@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jarvis-cli"
+version = "0.1.0"
+description = "Asistente personal local para Linux controlado por lenguaje natural"
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [
+  { name = "Miguel" }
+]
+dependencies = [
+  "httpx>=0.28,<1.0",
+  "textual>=8.2,<9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3,<9.0",
+]
+
+[project.scripts]
+jarvis = "jarvis.cli.app:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

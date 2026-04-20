@@ -1,0 +1,53 @@
+# Copia este archivo a ~/.config/jarvis/config.toml y ajusta los valores.
+
+provider = "openai-compatible"
+api_key = "sk-xxxx"
+base_url = "https://api.openai.com/v1"
+model = "gpt-4.1-mini"
+timeout = 30.0
+verbose = false
+color = true
+confirm_safe_actions = false
+paranoia_mode = false
+json_mode = false
+shell = "/bin/bash"
+history_dir = "~/.local/share/jarvis/history"
+
+# Las escrituras fuera de estas rutas escalan el riesgo y fuerzan confirmacion.
+allowed_directories = [
+  "~/",
+]
+
+# Si de verdad necesitas escribir aqui, hazlo por una herramienta especifica y confirma.
+protected_directories = [
+  "/etc",
+  "/usr",
+  "/boot",
+  "/var/lib",
+]
+
+# Prefijos permitidos para tool_run_shell_command. Si esta vacio, se permite cualquier
+# comando no denegado, aunque el riesgo y las confirmaciones siguen aplicando.
+command_allowlist = [
+  "git",
+  "python",
+  "pytest",
+  "journalctl",
+  "systemctl",
+  "apt-get",
+  "ss",
+  "ps",
+  "du",
+  "ls",
+  "find",
+]
+
+# Prefijos bloqueados o fuertemente restringidos por defecto.
+command_denylist = [
+  "rm",
+  "mkfs",
+  "dd",
+  "shutdown",
+  "reboot",
+]
+

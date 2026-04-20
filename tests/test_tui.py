@@ -1,0 +1,216 @@
+from pathlib import Path
+
+import pytest
+from textual.widgets import Collapsible, TextArea
+
+from jarvis.config.models import AppConfig
+from jarvis.core.history import HistoryLogger
+from jarvis.core.models import ActionPlan, ExecutionMode, InteractionResult, RiskLevel, RuntimeOptions
+from jarvis.core.orchestrator import Orchestrator
+from jarvis.security import SecurityPolicy
+from jarvis.tools import build_registry
+from jarvis.tui import JarvisTextualApp
+from jarvis.tui.app import (
+    _consume_duplicate_key_stream,
+    _is_duplicate_paste,
+    _looks_like_recent_duplicate_in_value,
+    _normalize_pasted_prompt_text,
+    _should_suppress_duplicate_key_stream,
+)
+
+
+class StaticPlanner:
+    def __init__(self, plan: ActionPlan) -> None:
+        self._plan = plan
+
+    def plan(self, user_message: str, runtime: RuntimeOptions) -> ActionPlan:
+        return self._plan
+
+
+def make_plan() -> ActionPlan:
+    return ActionPlan.from_dict(
+        "mensaje",
+        {
+            "intent": "system-info",
+            "risk_level": "low",
+            "mode": "info",
+            "task_complete": True,
+            "explanation": "inspect system details",
+            "proposed_steps": ["collect local info"],
+            "command_preview": None,
+            "needs_confirmation": False,
+            "selected_tool": "tool_system_info",
+            "tool_args": {},
+        },
+    )
+
+
+@pytest.mark.anyio
+async def test_textual_app_mounts(tmp_path) -> None:
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    policy = SecurityPolicy(config, registry)
+    orchestrator = Orchestrator(
+        planner=StaticPlanner(make_plan()),
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+    app = JarvisTextualApp(
+        orchestrator,
+        config=config,
+        config_path=tmp_path / "config.toml",
+        cwd=tmp_path,
+        assume_yes=False,
+        suggest_only=False,
+    )
+
+    async with app.run_test() as pilot:
+        assert app.query_one("#prompt")
+        assert app.query_one("#conversation-log")
+        assert app.query_one("#technical-context")
+        assert app.query_one("#technical-info", Collapsible).collapsed is True
+        assert app.query_one("#conversation-log", TextArea).soft_wrap is False
+        app._toggle_confirmation(True)
+        assert str(app.query_one("#confirm-bar").styles.display) == "block"
+        app._toggle_confirmation(False)
+        assert str(app.query_one("#confirm-bar").styles.display) == "none"
+
+
+def test_prompt_paste_normalization_keeps_all_lines() -> None:
+    assert _normalize_pasted_prompt_text("línea uno\nlínea dos\n\nlínea tres") == "línea uno línea dos línea tres"
+
+
+def test_prompt_paste_normalization_dedupes_concatenated_wrapped_url() -> None:
+    pasted = (
+        "https://www.jornada.com.mx/noticia/2026/04/19/mundo/trump-as\n"
+        "https://www.jornada.com.mx/noticia/2026/04/19/mundo/trump-asegura-que-eu-incauto-buque-irani-"
+        "en-el-estrecho-de-ormuz-tras-romper-bloqueo qué opinas"
+    )
+    normalized = _normalize_pasted_prompt_text(pasted)
+    assert normalized.startswith("https://www.jornada.com.mx/noticia/2026/04/19/mundo/trump-asegura-que-eu-incauto-buque-irani-")
+    assert "trump-ashttps://www.jornada.com.mx" not in normalized
+
+
+def test_paste_dedup_window_detects_duplicate() -> None:
+    assert _is_duplicate_paste(
+        previous_text="hola mundo",
+        previous_at=10.0,
+        candidate_text="hola mundo",
+        now=10.2,
+        window_seconds=0.35,
+    )
+    assert not _is_duplicate_paste(
+        previous_text="hola mundo",
+        previous_at=10.0,
+        candidate_text="hola mundo",
+        now=10.5,
+        window_seconds=0.35,
+    )
+    assert not _is_duplicate_paste(
+        previous_text="hola mundo",
+        previous_at=10.0,
+        candidate_text="otro texto",
+        now=10.1,
+        window_seconds=0.35,
+    )
+
+
+def test_recent_value_duplicate_guard() -> None:
+    assert _looks_like_recent_duplicate_in_value(
+        value="prefijo hola mundo",
+        selection_start=len("prefijo hola mundo"),
+        candidate_text="hola mundo",
+        previous_at=10.0,
+        now=10.2,
+        window_seconds=2.0,
+    )
+    assert not _looks_like_recent_duplicate_in_value(
+        value="prefijo hola mundo",
+        selection_start=len("prefijo hola mundo"),
+        candidate_text="hola mundo",
+        previous_at=10.0,
+        now=13.0,
+        window_seconds=2.0,
+    )
+
+
+def test_key_stream_suppression_for_duplicate_paste() -> None:
+    stream = "hola mundo"
+    assert _should_suppress_duplicate_key_stream(
+        character="h",
+        now=10.1,
+        suppress_until=12.0,
+        current_stream=stream,
+    )
+    stream = _consume_duplicate_key_stream(character="h", stream=stream)
+    assert stream == "ola mundo"
+    stream = _consume_duplicate_key_stream(character="o", stream=stream)
+    assert stream == "la mundo"
+    stream = _consume_duplicate_key_stream(character="l", stream=stream)
+    stream = _consume_duplicate_key_stream(character="a", stream=stream)
+    stream = _consume_duplicate_key_stream(character=" ", stream=stream)
+    assert stream == "mundo"
+    assert not _should_suppress_duplicate_key_stream(
+        character="x",
+        now=10.1,
+        suppress_until=12.0,
+        current_stream=stream,
+    )
+
+
+def test_tui_follow_up_context_keeps_last_turn_even_if_success(tmp_path) -> None:
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    policy = SecurityPolicy(config, registry)
+    orchestrator = Orchestrator(
+        planner=StaticPlanner(make_plan()),
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+    app = JarvisTextualApp(
+        orchestrator,
+        config=config,
+        config_path=tmp_path / "config.toml",
+        cwd=tmp_path,
+        assume_yes=False,
+        suggest_only=False,
+    )
+    result = InteractionResult(
+        plan=ActionPlan(
+            user_message="hola",
+            intent="system-info",
+            risk_level=RiskLevel.LOW,
+            mode=ExecutionMode.INFO,
+            task_complete=True,
+            explanation="demo",
+            proposed_steps=["one"],
+            command_preview=None,
+            needs_confirmation=False,
+            selected_tool="tool_system_info",
+            tool_args={},
+        ),
+        effective_risk=RiskLevel.LOW,
+        needs_confirmation=False,
+        warnings=[],
+        executed=True,
+        confirmed=True,
+        blocked=False,
+        summary="ok",
+        stdout="stdout demo",
+        stderr="",
+        returncode=0,
+    )
+    app.result_history = [result]
+    app.last_result = result
+
+    context = app._build_follow_up_context()
+
+    assert context
+    assert any(isinstance(item, dict) and item.get("intent") == "system-info" for item in context)
+    assert any(isinstance(item, dict) and item.get("task_complete") is True for item in context)
