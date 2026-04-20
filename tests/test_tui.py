@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import pytest
-from textual.widgets import Collapsible, TextArea
+from textual.widgets import Button, Collapsible, TextArea
 
 from jarvis.config.models import AppConfig
 from jarvis.core.history import HistoryLogger
@@ -12,9 +12,11 @@ from jarvis.tools import build_registry
 from jarvis.tui import JarvisTextualApp
 from jarvis.tui.app import (
     _consume_duplicate_key_stream,
+    _detect_project_root,
     _is_duplicate_paste,
     _looks_like_recent_duplicate_in_value,
     _normalize_pasted_prompt_text,
+    _same_repository_remote,
     _should_suppress_duplicate_key_stream,
 )
 
@@ -73,6 +75,9 @@ async def test_textual_app_mounts(tmp_path) -> None:
         assert app.query_one("#technical-context")
         assert app.query_one("#technical-info", Collapsible).collapsed is True
         assert app.query_one("#conversation-log", TextArea).soft_wrap is False
+        app.action_open_config()
+        await pilot.pause()
+        assert app.screen_stack[-1].query_one("#config-update", Button)
         app._toggle_confirmation(True)
         assert str(app.query_one("#confirm-bar").styles.display) == "block"
         app._toggle_confirmation(False)
@@ -159,6 +164,31 @@ def test_key_stream_suppression_for_duplicate_paste() -> None:
         suppress_until=12.0,
         current_stream=stream,
     )
+
+
+def test_repository_remote_comparison_handles_https_and_ssh() -> None:
+    assert _same_repository_remote(
+        "https://github.com/miangeldev/jarvis",
+        "git@github.com:miangeldev/jarvis.git",
+    )
+    assert not _same_repository_remote(
+        "https://github.com/miangeldev/jarvis",
+        "https://github.com/miangeldev/otro-repo",
+    )
+
+
+def test_detect_project_root_from_nested_file(tmp_path) -> None:
+    root = tmp_path / "jarvis"
+    nested = root / "src" / "jarvis" / "tui"
+    nested.mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    app_file = nested / "app.py"
+    app_file.write_text("", encoding="utf-8")
+
+    detected = _detect_project_root(app_file)
+
+    assert detected == root
 
 
 def test_tui_follow_up_context_keeps_last_turn_even_if_success(tmp_path) -> None:

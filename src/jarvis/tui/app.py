@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +24,9 @@ from textual.widgets import Button, Checkbox, Collapsible, Footer, Header, Input
 from jarvis.config import AppConfig, save_config
 from jarvis.core import ExecutionMode, Orchestrator, RuntimeOptions, SessionMemory
 from jarvis.core.models import InteractionResult, PreparedAction, RiskLevel
+
+
+UPDATE_REPO_URL = "https://github.com/miangeldev/jarvis"
 
 
 class PromptInput(Input):
@@ -123,13 +129,33 @@ class ExecutionProgress(Message):
         super().__init__()
 
 
+class UpdateCompleted(Message):
+    def __init__(self, result: "SelfUpdateResult") -> None:
+        self.result = result
+        super().__init__()
+
+
 @dataclass(slots=True)
 class ConfigUpdate:
     config: AppConfig
     path: Path
 
 
-class ConfigScreen(ModalScreen[ConfigUpdate | None]):
+@dataclass(slots=True)
+class UpdateRequest:
+    repo_url: str
+
+
+@dataclass(slots=True)
+class SelfUpdateResult:
+    success: bool
+    summary: str
+    stdout: str = ""
+    stderr: str = ""
+    repo_root: str = ""
+
+
+class ConfigScreen(ModalScreen[ConfigUpdate | UpdateRequest | None]):
     CSS = """
     ConfigScreen {
         align: center middle;
@@ -238,6 +264,7 @@ class ConfigScreen(ModalScreen[ConfigUpdate | None]):
             yield Static("", id="config-error")
             with Horizontal(id="config-actions"):
                 yield Button("Guardar", id="config-save", variant="success")
+                yield Button("Actualizar", id="config-update", variant="primary")
                 yield Button("Cancelar", id="config-cancel", variant="default")
 
     def on_mount(self) -> None:
@@ -246,6 +273,8 @@ class ConfigScreen(ModalScreen[ConfigUpdate | None]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "config-save":
             self.action_save()
+        elif event.button.id == "config-update":
+            self.action_update()
         elif event.button.id == "config-cancel":
             self.action_cancel()
 
@@ -276,6 +305,9 @@ class ConfigScreen(ModalScreen[ConfigUpdate | None]):
             self.query_one("#config-error", Static).update(f"No pude guardar: {exc}")
             return
         self.dismiss(ConfigUpdate(config=config, path=self.config_path))
+
+    def action_update(self) -> None:
+        self.dismiss(UpdateRequest(repo_url=UPDATE_REPO_URL))
 
 
 class JarvisTextualApp(App[None]):
@@ -668,6 +700,15 @@ class JarvisTextualApp(App[None]):
         )
         self.post_message(ExecutionCompleted(result))
 
+    @work(thread=True, exclusive=True, exit_on_error=False)
+    def _run_self_update(self, repo_url: str) -> None:
+        result = _update_from_github(
+            repo_url=repo_url,
+            app_file=Path(__file__).resolve(),
+            timeout=max(45.0, self.config.timeout * 4),
+        )
+        self.post_message(UpdateCompleted(result))
+
     def on_planning_failed(self, message: PlanningFailed) -> None:
         self._set_busy(False)
         self._feedback(f"No pude preparar el plan: {message.error}", kind="warning")
@@ -794,6 +835,43 @@ class JarvisTextualApp(App[None]):
         if not result.continuation_available:
             self._update_status(_status_from_result(result))
 
+    def on_update_completed(self, message: UpdateCompleted) -> None:
+        result = message.result
+        self._set_busy(False)
+        self._toggle_confirmation(False)
+        self._feedback(result.summary, kind="muted" if result.success else "warning")
+        if result.success:
+            self._append_assistant_message(
+                "Actualización completada. Reinicia Jarvis para cargar la versión más reciente."
+            )
+            self._update_status(
+                "Actualización completada.\n\nReinicia Jarvis para aplicar cambios."
+            )
+        else:
+            self._append_assistant_message(
+                "No pude completar la actualización automática. Revisa la salida técnica para ver el motivo."
+            )
+            self._update_status(
+                "Actualización fallida.\n\nLa salida técnica muestra el detalle del error."
+            )
+        self._update_technical_outputs(
+            plan_text=json.dumps(
+                {
+                    "intent": "self-update",
+                    "repo_url": UPDATE_REPO_URL,
+                    "repo_root": result.repo_root,
+                    "success": result.success,
+                    "summary": result.summary,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            context_text=self._technical_context,
+            trace_text=self._technical_trace,
+            stdout=result.stdout or "Sin salida.",
+            stderr=result.stderr or "Sin errores.",
+        )
+
     def on_execution_progress(self, message: ExecutionProgress) -> None:
         payload = message.payload
         stage = str(payload.get("stage", ""))
@@ -907,6 +985,7 @@ class JarvisTextualApp(App[None]):
         self.busy = busy
         self.query_one("#send", Button).disabled = busy
         self.query_one("#plan-only", Button).disabled = busy
+        self.query_one("#open-config", Button).disabled = busy
         self.query_one("#prompt", Input).disabled = busy
         confirmation_enabled = self.pending_prepared is not None and not busy
         self.query_one("#confirm", Button).disabled = not confirmation_enabled
@@ -938,8 +1017,16 @@ class JarvisTextualApp(App[None]):
                 )
         return context[-4:]
 
-    def _on_config_closed(self, result: ConfigUpdate | None) -> None:
+    def _on_config_closed(self, result: ConfigUpdate | UpdateRequest | None) -> None:
         if result is None:
+            return
+        if isinstance(result, UpdateRequest):
+            self._feedback("Buscando cambios en GitHub y aplicando actualización local…", kind="muted")
+            self._update_status(
+                "Actualizando Jarvis.\n\nHaré pull del repositorio y refrescaré la instalación editable."
+            )
+            self._set_busy(True)
+            self._run_self_update(result.repo_url)
             return
         save_config(result.config, result.path)
         self._apply_config(result.config)
@@ -1207,6 +1294,186 @@ def _prefer_more_complete_url(left: str, right: str) -> str:
     if left.startswith(right):
         return left
     return right if len(right) >= len(left) else left
+
+
+def _update_from_github(
+    *,
+    repo_url: str,
+    app_file: Path,
+    timeout: float,
+) -> SelfUpdateResult:
+    repo_root = _detect_project_root(app_file)
+    if repo_root is None:
+        return SelfUpdateResult(
+            success=False,
+            summary="No pude detectar el directorio del proyecto para actualizar.",
+            stderr="Project root not found from current installation.",
+        )
+    if not (repo_root / ".git").exists():
+        return SelfUpdateResult(
+            success=False,
+            summary="Esta instalación no parece provenir de un clon git. No puedo auto-actualizarla.",
+            stderr=f"No .git directory found in {repo_root}",
+            repo_root=str(repo_root),
+        )
+    if shutil.which("git") is None:
+        return SelfUpdateResult(
+            success=False,
+            summary="No encontré `git` en el sistema.",
+            stderr="git executable not found in PATH.",
+            repo_root=str(repo_root),
+        )
+
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+
+    def run_cmd(argv: list[str], *, cmd_timeout: float = timeout) -> subprocess.CompletedProcess[str]:
+        completed = subprocess.run(
+            argv,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=cmd_timeout,
+            check=False,
+        )
+        _append_command_output(stdout_parts, stderr_parts, argv, completed.stdout, completed.stderr)
+        return completed
+
+    remote = run_cmd(["git", "remote", "get-url", "origin"])
+    if remote.returncode != 0:
+        added = run_cmd(["git", "remote", "add", "origin", repo_url])
+        if added.returncode != 0:
+            return SelfUpdateResult(
+                success=False,
+                summary="No pude configurar el remoto `origin`.",
+                stdout="\n\n".join(stdout_parts),
+                stderr="\n\n".join(stderr_parts),
+                repo_root=str(repo_root),
+            )
+    else:
+        current_origin = remote.stdout.strip()
+        if current_origin and not _same_repository_remote(current_origin, repo_url):
+            changed = run_cmd(["git", "remote", "set-url", "origin", repo_url])
+            if changed.returncode != 0:
+                return SelfUpdateResult(
+                    success=False,
+                    summary="No pude actualizar la URL del remoto `origin`.",
+                    stdout="\n\n".join(stdout_parts),
+                    stderr="\n\n".join(stderr_parts),
+                    repo_root=str(repo_root),
+                )
+
+    fetched = run_cmd(["git", "fetch", "origin", "--prune"])
+    if fetched.returncode != 0:
+        return SelfUpdateResult(
+            success=False,
+            summary="Falló `git fetch` durante la actualización.",
+            stdout="\n\n".join(stdout_parts),
+            stderr="\n\n".join(stderr_parts),
+            repo_root=str(repo_root),
+        )
+
+    branch_info = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    if branch_info.returncode != 0:
+        return SelfUpdateResult(
+            success=False,
+            summary="No pude detectar la rama actual del repositorio.",
+            stdout="\n\n".join(stdout_parts),
+            stderr="\n\n".join(stderr_parts),
+            repo_root=str(repo_root),
+        )
+    branch = branch_info.stdout.strip()
+    if not branch or branch == "HEAD":
+        return SelfUpdateResult(
+            success=False,
+            summary="El repo está en detached HEAD. Cambia a una rama antes de actualizar.",
+            stdout="\n\n".join(stdout_parts),
+            stderr="\n\n".join(stderr_parts),
+            repo_root=str(repo_root),
+        )
+
+    pulled = run_cmd(["git", "pull", "--ff-only", "origin", branch])
+    if pulled.returncode != 0:
+        return SelfUpdateResult(
+            success=False,
+            summary=f"Falló `git pull` para la rama `{branch}`.",
+            stdout="\n\n".join(stdout_parts),
+            stderr="\n\n".join(stderr_parts),
+            repo_root=str(repo_root),
+        )
+
+    pip_installed = run_cmd(
+        [sys.executable, "-m", "pip", "install", "-e", f"{repo_root}[dev]"],
+        cmd_timeout=max(timeout, 180.0),
+    )
+    if pip_installed.returncode != 0:
+        return SelfUpdateResult(
+            success=False,
+            summary="Actualicé git, pero falló la reinstalación editable con pip.",
+            stdout="\n\n".join(stdout_parts),
+            stderr="\n\n".join(stderr_parts),
+            repo_root=str(repo_root),
+        )
+
+    return SelfUpdateResult(
+        success=True,
+        summary=f"Repositorio actualizado desde {repo_url} en la rama `{branch}`.",
+        stdout="\n\n".join(stdout_parts),
+        stderr="\n\n".join(stderr_parts),
+        repo_root=str(repo_root),
+    )
+
+
+def _append_command_output(
+    stdout_parts: list[str],
+    stderr_parts: list[str],
+    argv: list[str],
+    stdout: str,
+    stderr: str,
+) -> None:
+    command_line = " ".join(argv)
+    if stdout.strip():
+        stdout_parts.append(f"$ {command_line}\n{stdout.strip()}")
+    else:
+        stdout_parts.append(f"$ {command_line}")
+    if stderr.strip():
+        stderr_parts.append(f"$ {command_line}\n{stderr.strip()}")
+
+
+def _detect_project_root(app_file: Path) -> Path | None:
+    candidates: list[Path] = []
+    for candidate in [app_file.parent, *app_file.parents, Path.cwd().resolve()]:
+        if candidate not in candidates:
+            candidates.append(candidate)
+    for candidate in candidates:
+        if (candidate / ".git").exists() and (candidate / "pyproject.toml").exists():
+            return candidate
+    for candidate in candidates:
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _same_repository_remote(left: str, right: str) -> bool:
+    return _normalize_repository_identifier(left) == _normalize_repository_identifier(right)
+
+
+def _normalize_repository_identifier(remote: str) -> str:
+    raw = remote.strip()
+    if not raw:
+        return ""
+    if raw.startswith("git@"):
+        suffix = raw.split("@", 1)[1]
+        host, _, path = suffix.partition(":")
+        normalized = f"{host.casefold()}/{path.lstrip('/')}"
+    else:
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").casefold()
+        path = parsed.path.lstrip("/")
+        normalized = f"{host}/{path}"
+    if normalized.endswith(".git"):
+        normalized = normalized[:-4]
+    return normalized.rstrip("/")
 
 
 def _format_trace(trace: list[dict[str, object]]) -> str:
