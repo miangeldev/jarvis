@@ -357,7 +357,9 @@ class JarvisTextualApp(App[None]):
     }
 
     #sidebar {
+        layout: vertical;
         width: 1fr;
+        overflow-y: auto;
     }
 
     #technical-shell.expanded {
@@ -382,7 +384,7 @@ class JarvisTextualApp(App[None]):
     }
 
     #feedback-log {
-        min-height: 10;
+        min-height: 4;
     }
 
     #status-summary {
@@ -405,13 +407,24 @@ class JarvisTextualApp(App[None]):
         margin-right: 1;
     }
 
-    #actions, #confirm-bar {
+    #actions {
         height: auto;
         margin-top: 1;
+        dock: bottom;
     }
 
     #confirm-bar {
-        display: none;
+        height: auto;
+        margin-top: 1;
+        border: tall #2f2f2f;
+        background: #141414;
+        padding: 0 1;
+    }
+
+    #confirm-hint {
+        width: 1fr;
+        color: #bfbfbf;
+        padding-top: 1;
     }
 
     #technical-info {
@@ -430,6 +443,8 @@ class JarvisTextualApp(App[None]):
         Binding("ctrl+i", "toggle_info", "Info"),
         Binding("ctrl+r", "reuse_output", "Usar salida"),
         Binding("ctrl+g", "open_config", "Config"),
+        Binding("ctrl+y", "confirm_pending", "Confirmar"),
+        Binding("ctrl+n", "cancel_pending", "Cancelar"),
         Binding("ctrl+l", "focus_prompt", "Entrada"),
         Binding("ctrl+c", "quit", "Salir"),
     ]
@@ -506,9 +521,13 @@ class JarvisTextualApp(App[None]):
                         yield Button("Info", id="toggle-info")
                         yield Button("Usar salida", id="reuse-output", disabled=True)
                         yield Button("Config", id="open-config")
-                    with Horizontal(id="confirm-bar"):
-                        yield Button("Confirmar", id="confirm", variant="success")
-                        yield Button("Cancelar", id="cancel", variant="error")
+            with Horizontal(id="confirm-bar"):
+                yield Static(
+                    "Confirmación pendiente: usa botones, Ctrl+Y/Ctrl+N o /confirm /cancel.",
+                    id="confirm-hint",
+                )
+                yield Button("Confirmar", id="confirm", variant="success")
+                yield Button("Cancelar", id="cancel", variant="error")
             with Vertical(id="technical-shell"):
                 yield Static("Información técnica", classes="section-title")
                 with Collapsible(title="Detalles de ejecución", collapsed=True, id="technical-info"):
@@ -563,6 +582,7 @@ class JarvisTextualApp(App[None]):
     def on_mount(self) -> None:
         self.query_one("#prompt", Input).focus()
         self._sync_technical_shell()
+        self._toggle_confirmation(False)
         self._feedback("Listo. Puedes preguntarme por el sistema, archivos o tareas de desarrollo.")
         if self.initial_message:
             self.call_after_refresh(self._submit_initial_message)
@@ -613,6 +633,16 @@ class JarvisTextualApp(App[None]):
     def action_open_config(self) -> None:
         self.push_screen(ConfigScreen(self.config, self.config_path), self._on_config_closed)
 
+    def action_confirm_pending(self) -> None:
+        if self.pending_prepared is None or self.busy:
+            return
+        self._confirm_pending(True)
+
+    def action_cancel_pending(self) -> None:
+        if self.pending_prepared is None or self.busy:
+            return
+        self._confirm_pending(False)
+
     def _submit_initial_message(self) -> None:
         prompt = self.query_one("#prompt", Input)
         prompt.value = self.initial_message or ""
@@ -625,11 +655,23 @@ class JarvisTextualApp(App[None]):
         message = prompt.value.strip()
         if not message:
             return
+        command = message.casefold()
+        if command in {"/confirm", "confirmar"} and self.pending_prepared is not None:
+            prompt.value = ""
+            self._confirm_pending(True)
+            return
+        if command in {"/cancel", "cancelar"} and self.pending_prepared is not None:
+            prompt.value = ""
+            self._confirm_pending(False)
+            return
         if self.pending_prepared is not None:
             self.pending_prepared = None
             self.pending_runtime = None
             self.pending_kind = "confirm"
             self._toggle_confirmation(False)
+            self._set_confirmation_hint(
+                "Confirmación pendiente: usa botones, Ctrl+Y/Ctrl+N o /confirm /cancel."
+            )
             self._set_confirmation_labels("Confirmar", "Cancelar")
             self._feedback("Descarto el plan pendiente y preparo uno nuevo.", kind="muted")
         prompt.value = ""
@@ -657,6 +699,9 @@ class JarvisTextualApp(App[None]):
         self.pending_runtime = None
         self.pending_kind = "confirm"
         self._toggle_confirmation(False)
+        self._set_confirmation_hint(
+            "Confirmación pendiente: usa botones, Ctrl+Y/Ctrl+N o /confirm /cancel."
+        )
         self._set_confirmation_labels("Confirmar", "Cancelar")
         self._set_busy(True)
         if confirmed:
@@ -742,8 +787,15 @@ class JarvisTextualApp(App[None]):
             self.pending_kind = "policy_override"
             self._set_busy(False)
             self._set_confirmation_labels("Ejecutar igual", "Cancelar")
+            self._set_confirmation_hint(
+                "Acción bloqueada: revisa el comando y confirma si quieres ejecutar bajo tu responsabilidad."
+            )
             self._toggle_confirmation(True)
             self._feedback("La política marcó esta acción como bloqueada.", kind="warning")
+            self._feedback(
+                "Si no ves botones, usa Ctrl+Y/Ctrl+N o escribe /confirm /cancel en el prompt.",
+                kind="muted",
+            )
             if prepared.command_preview:
                 self._feedback(f"Intento: {prepared.command_preview}", kind="muted")
             self._update_status(
@@ -775,8 +827,15 @@ class JarvisTextualApp(App[None]):
             self.pending_kind = "confirm"
             self._set_busy(False)
             self._set_confirmation_labels("Confirmar", "Cancelar")
+            self._set_confirmation_hint(
+                "Confirmación necesaria para ejecutar el plan. Puedes usar botones o Ctrl+Y/Ctrl+N."
+            )
             self._toggle_confirmation(True)
             self._feedback("Necesito tu confirmación antes de ejecutar.")
+            self._feedback(
+                "Si no ves botones, usa Ctrl+Y/Ctrl+N o escribe /confirm /cancel en el prompt.",
+                kind="muted",
+            )
             self._update_status("Plan preparado.\n\nRevísalo y pulsa Confirmar si quieres seguir.")
             self._append_assistant_message(_humanize_prepared(prepared))
             return
@@ -817,6 +876,9 @@ class JarvisTextualApp(App[None]):
             self.pending_runtime = result.continuation_runtime
             self.pending_kind = "continue"
             self._set_confirmation_labels("Continuar", "Detener")
+            self._set_confirmation_hint(
+                "Hay más pasos listos. Pulsa Continuar (o Ctrl+Y) para seguir sin perder contexto."
+            )
             self._set_busy(False)
             self._toggle_confirmation(True)
             self._feedback(result.continuation_reason, kind="muted")
@@ -956,11 +1018,17 @@ class JarvisTextualApp(App[None]):
 
     def _toggle_confirmation(self, visible: bool) -> None:
         bar = self.query_one("#confirm-bar", Horizontal)
+        # Compat across terminals/textual builds: keep both signals in sync.
+        bar.display = visible
         bar.styles.display = "block" if visible else "none"
+        bar.refresh(layout=True)
 
     def _set_confirmation_labels(self, confirm_label: str, cancel_label: str) -> None:
         self.query_one("#confirm", Button).label = confirm_label
         self.query_one("#cancel", Button).label = cancel_label
+
+    def _set_confirmation_hint(self, text: str) -> None:
+        self.query_one("#confirm-hint", Static).update(text)
 
     def _apply_result_side_effects(self, result: InteractionResult) -> bool:
         working_directory = result.data.get("working_directory") if isinstance(result.data, dict) else None

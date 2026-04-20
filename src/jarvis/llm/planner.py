@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Protocol
 
 from jarvis.config.models import AppConfig
-from jarvis.core.models import ActionPlan, RuntimeOptions
+from jarvis.core.models import ActionPlan, ExecutionMode, RuntimeOptions
 from jarvis.llm.client import OpenAICompatibleClient
 from jarvis.tools.base import ToolRegistry
 
@@ -32,7 +32,29 @@ class RemotePlanner:
                 runtime.follow_up_context,
             ),
         )
-        return ActionPlan.from_dict(user_message, payload)
+        plan = ActionPlan.from_dict(user_message, payload)
+        if not self._should_retry_for_executable_fallback(plan, runtime):
+            return plan
+
+        retry_payload = self.client.complete_json(
+            system_prompt=self._system_prompt(),
+            user_prompt=self._user_prompt(
+                user_message,
+                runtime.cwd,
+                runtime.suggest_only,
+                runtime.conversation_context,
+                runtime.follow_up_context,
+                retry_directive=(
+                    "Previous plan returned tool_explain_only for an actionable request. "
+                    "Replan with an executable tool if possible. "
+                    "Prefer a concrete argv command with tool_run_shell_command when no dedicated tool exists."
+                ),
+            ),
+        )
+        retry_plan = ActionPlan.from_dict(user_message, retry_payload)
+        if self._is_better_executable_plan(original=plan, retry=retry_plan):
+            return retry_plan
+        return plan
 
     def _system_prompt(self) -> str:
         tools_blob = json.dumps(self.registry.manifest(), ensure_ascii=False, indent=2)
@@ -49,6 +71,8 @@ Rules:
 - Prefer dedicated tools over tool_run_shell_command.
 - If no dedicated tool exists but the task still seems solvable from Bash, prefer a concrete shell command over inventing a new tool.
 - When you need to infer a command name or verify available options, use standard Bash-friendly discovery patterns such as command --help, man, whereis, or a likely executable name before giving up.
+- Never answer an actionable local request with capability excuses (for example, "I am not programmed for this").
+- For actionable local requests, prefer doing at least one executable step (dedicated tool first, then tool_run_shell_command) instead of defaulting to tool_explain_only.
 - Never use shell commands only to read environment variables or detect the desktop session when a dedicated tool exists.
 - For desktop environment, window manager, Wayland/X11, session type, or graphical-session questions, prefer tool_graphical_session_info.
 - For date or time questions, prefer tool_time_info.
@@ -65,6 +89,7 @@ Rules:
   step 3: tool_explain_only with a concise synthesis and source URLs, task_complete=true
 - If recent_context contains a previous tool_web_search result with data.results, reuse those URLs directly in tool_web_open.url or tool_web_follow_links.seed_urls.
 - If the user asks what the assistant can do, for suggestions, or for example prompts, use tool_explain_only and put the useful answer in tool_args.message.
+- Use tool_explain_only for non-executable answers only (capabilities, suggestions, conceptual explanations) or as the final synthesis after previous execution steps already gathered evidence.
 - Respect conversation_context.active_path as the current target unless the user clearly changes project, path, or repo.
 - If conversation_context.project_aliases contains the project name mentioned by the user, reuse that mapped path instead of searching the filesystem broadly again.
 - If the user refers to "el proyecto", "el repo", "ahi", "ahí", "ese", "continua", "continúa", "sigue", or similar follow-up language, prefer the active path from memory.
@@ -111,6 +136,8 @@ Available tools:
         suggest_only: bool,
         conversation_context: dict[str, object],
         follow_up_context: list[dict[str, object]],
+        *,
+        retry_directive: str | None = None,
     ) -> str:
         payload = {
             "user_message": user_message,
@@ -121,4 +148,26 @@ Available tools:
             "conversation_context": conversation_context,
             "recent_context": follow_up_context[-3:],
         }
+        if retry_directive:
+            payload["retry_directive"] = retry_directive
         return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def _should_retry_for_executable_fallback(self, plan: ActionPlan, runtime: RuntimeOptions) -> bool:
+        if runtime.suggest_only:
+            return False
+        if plan.mode == ExecutionMode.SUGGEST_ONLY:
+            return False
+        if plan.selected_tool != "tool_explain_only":
+            return False
+        return True
+
+    def _is_better_executable_plan(self, *, original: ActionPlan, retry: ActionPlan) -> bool:
+        if original.selected_tool == "tool_explain_only" and retry.selected_tool != "tool_explain_only":
+            return True
+        if (
+            retry.selected_tool == "tool_run_shell_command"
+            and isinstance(retry.tool_args.get("argv"), list)
+            and bool(retry.tool_args.get("argv"))
+        ):
+            return True
+        return False

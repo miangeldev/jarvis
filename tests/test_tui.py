@@ -5,7 +5,7 @@ from textual.widgets import Button, Collapsible, TextArea
 
 from jarvis.config.models import AppConfig
 from jarvis.core.history import HistoryLogger
-from jarvis.core.models import ActionPlan, ExecutionMode, InteractionResult, RiskLevel, RuntimeOptions
+from jarvis.core.models import ActionPlan, ExecutionMode, InteractionResult, PreparedAction, RiskLevel, RuntimeOptions
 from jarvis.core.orchestrator import Orchestrator
 from jarvis.security import SecurityPolicy
 from jarvis.tools import build_registry
@@ -73,15 +73,75 @@ async def test_textual_app_mounts(tmp_path) -> None:
         assert app.query_one("#prompt")
         assert app.query_one("#conversation-log")
         assert app.query_one("#technical-context")
+        assert app.query_one("#confirm-hint")
         assert app.query_one("#technical-info", Collapsible).collapsed is True
         assert app.query_one("#conversation-log", TextArea).soft_wrap is False
         app.action_open_config()
         await pilot.pause()
         assert app.screen_stack[-1].query_one("#config-update", Button)
         app._toggle_confirmation(True)
-        assert str(app.query_one("#confirm-bar").styles.display) == "block"
+        assert app.query_one("#confirm-bar").display is True
         app._toggle_confirmation(False)
-        assert str(app.query_one("#confirm-bar").styles.display) == "none"
+        assert app.query_one("#confirm-bar").display is False
+
+
+@pytest.mark.anyio
+async def test_prompt_confirm_commands_work_without_buttons(tmp_path) -> None:
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    policy = SecurityPolicy(config, registry)
+    orchestrator = Orchestrator(
+        planner=StaticPlanner(make_plan()),
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+    app = JarvisTextualApp(
+        orchestrator,
+        config=config,
+        config_path=tmp_path / "config.toml",
+        cwd=tmp_path,
+        assume_yes=False,
+        suggest_only=False,
+    )
+
+    prepared = PreparedAction(
+        plan=make_plan(),
+        effective_risk=RiskLevel.LOW,
+        needs_confirmation=True,
+        warnings=[],
+        blocked=False,
+        command_preview="echo demo",
+    )
+
+    async with app.run_test() as pilot:
+        app.pending_prepared = prepared
+        app.pending_runtime = RuntimeOptions(cwd=tmp_path)
+        calls: list[bool] = []
+        app._confirm_pending = lambda confirmed: calls.append(confirmed)  # type: ignore[method-assign]
+        prompt = app.query_one("#prompt")
+        prompt.value = "/confirm"
+        app._submit_prompt()
+        assert calls == [True]
+
+        app.pending_prepared = prepared
+        app.pending_runtime = RuntimeOptions(cwd=tmp_path)
+        prompt.value = "/cancel"
+        app._submit_prompt()
+        assert calls == [True, False]
+
+        app.pending_prepared = prepared
+        app.pending_runtime = RuntimeOptions(cwd=tmp_path)
+        app.action_confirm_pending()
+        assert calls == [True, False, True]
+
+        app.pending_prepared = prepared
+        app.pending_runtime = RuntimeOptions(cwd=tmp_path)
+        app.action_cancel_pending()
+        assert calls == [True, False, True, False]
+        await pilot.pause()
 
 
 def test_prompt_paste_normalization_keeps_all_lines() -> None:
