@@ -4,7 +4,7 @@ from jarvis.config.models import AppConfig
 from jarvis.core import SessionMemory
 from jarvis.core.history import HistoryLogger
 from jarvis.core.models import ActionPlan, RiskLevel, RuntimeOptions
-from jarvis.core.orchestrator import MAX_CHAIN_STEPS, Orchestrator
+from jarvis.core.orchestrator import MAX_CHAIN_STEPS, MAX_FAILURE_RECOVERY_STEPS, Orchestrator
 from jarvis.security import SecurityPolicy
 from jarvis.tools import build_registry
 from jarvis.tools.base import BaseTool, ToolResult, ToolRuntime, ToolSpec
@@ -339,3 +339,136 @@ def test_blocked_policy_action_is_canceled_when_user_rejects_override(tmp_path) 
     assert result.policy_overridden is False
     assert result.summary == "Execution canceled by user."
     assert result.returncode == 0
+
+
+def test_orchestrator_retries_automatically_after_failed_step(tmp_path) -> None:
+    class FakeFailTool(BaseTool):
+        spec = ToolSpec(
+            name="tool_fake_fail",
+            description="always fail once",
+            risk_level=RiskLevel.LOW,
+        )
+
+        def preview(self, args: dict[str, object], runtime: ToolRuntime) -> str:
+            return "fake-fail"
+
+        def run(self, args: dict[str, object], runtime: ToolRuntime) -> ToolResult:
+            return ToolResult(
+                success=False,
+                summary="apt-get command not found",
+                stderr="apt-get: command not found",
+                returncode=127,
+            )
+
+    class FakeRecoverTool(BaseTool):
+        spec = ToolSpec(
+            name="tool_fake_recover",
+            description="recover successfully",
+            risk_level=RiskLevel.LOW,
+        )
+
+        def preview(self, args: dict[str, object], runtime: ToolRuntime) -> str:
+            return "fake-recover"
+
+        def run(self, args: dict[str, object], runtime: ToolRuntime) -> ToolResult:
+            return ToolResult(success=True, summary="recovered with an alternative path", returncode=0)
+
+    class RecoveryAwarePlanner:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.seen_recovery_hint = False
+
+        def plan(self, user_message: str, runtime: RuntimeOptions) -> ActionPlan:
+            self.calls += 1
+            if self.calls == 2:
+                self.seen_recovery_hint = any(
+                    isinstance(item, dict) and item.get("hint") == "automatic_recovery_retry"
+                    for item in runtime.follow_up_context
+                )
+            if self.calls == 1:
+                return make_plan(
+                    intent="first-failing-attempt",
+                    selected_tool="tool_fake_fail",
+                    mode="safe_exec",
+                    task_complete=True,
+                )
+            return make_plan(
+                intent="fallback-alternative",
+                selected_tool="tool_fake_recover",
+                mode="safe_exec",
+                task_complete=True,
+            )
+
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    registry.register(FakeFailTool())
+    registry.register(FakeRecoverTool())
+    policy = SecurityPolicy(config, registry)
+    planner = RecoveryAwarePlanner()
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+
+    result = orchestrator.handle("hazlo aunque falle y prueba alternativa", RuntimeOptions(cwd=tmp_path))
+
+    assert planner.calls == 2
+    assert planner.seen_recovery_hint is True
+    assert len(result.trace) == 2
+    assert result.trace[0]["tool"] == "tool_fake_fail"
+    assert result.trace[0]["returncode"] == 127
+    assert result.trace[1]["tool"] == "tool_fake_recover"
+    assert result.returncode == 0
+    assert result.plan.selected_tool == "tool_fake_recover"
+
+
+def test_orchestrator_limits_failure_recovery_attempts(tmp_path) -> None:
+    class FakeAlwaysFailTool(BaseTool):
+        spec = ToolSpec(
+            name="tool_fake_always_fail",
+            description="always fail",
+            risk_level=RiskLevel.LOW,
+        )
+
+        def preview(self, args: dict[str, object], runtime: ToolRuntime) -> str:
+            return "fake-always-fail"
+
+        def run(self, args: dict[str, object], runtime: ToolRuntime) -> ToolResult:
+            return ToolResult(success=False, summary="still failing", stderr="still failing", returncode=1)
+
+    class AlwaysFailPlanner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def plan(self, user_message: str, runtime: RuntimeOptions) -> ActionPlan:
+            self.calls += 1
+            return make_plan(
+                intent=f"failing-step-{self.calls}",
+                selected_tool="tool_fake_always_fail",
+                mode="safe_exec",
+                task_complete=True,
+            )
+
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    registry.register(FakeAlwaysFailTool())
+    policy = SecurityPolicy(config, registry)
+    planner = AlwaysFailPlanner()
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+
+    result = orchestrator.handle("intenta resolver aunque falle", RuntimeOptions(cwd=tmp_path))
+
+    assert len(result.trace) == MAX_FAILURE_RECOVERY_STEPS + 1
+    assert result.returncode == 1
+    assert planner.calls == MAX_FAILURE_RECOVERY_STEPS + 1

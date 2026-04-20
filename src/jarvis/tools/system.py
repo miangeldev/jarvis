@@ -204,7 +204,12 @@ class DiskUsageTool(BaseTool):
             "--block-size=1",
             str(path),
         ]
-        completed = run_command(command, cwd=runtime.cwd, timeout=runtime.config.timeout)
+        completed = run_command(
+            command,
+            cwd=runtime.cwd,
+            timeout=runtime.config.timeout,
+            sudo_password=runtime.sudo_password,
+        )
         if completed.returncode != 0:
             return ToolResult(
                 success=False,
@@ -252,6 +257,7 @@ class ProcessListTool(BaseTool):
             ["ps", "-eo", "pid,user,comm,%cpu,%mem", f"--sort=-{sort_key}"],
             cwd=runtime.cwd,
             timeout=runtime.config.timeout,
+            sudo_password=runtime.sudo_password,
         )
         if completed.returncode != 0:
             return ToolResult(False, "Process list failed", completed.stdout, completed.stderr, completed.returncode)
@@ -277,7 +283,12 @@ class PortListTool(BaseTool):
     def run(self, args: dict[str, Any], runtime: ToolRuntime) -> ToolResult:
         listening_only = require_bool(args, "listening_only", True)
         argv = ["ss", "-tulpn"] if listening_only else ["ss", "-tunap"]
-        completed = run_command(argv, cwd=runtime.cwd, timeout=runtime.config.timeout)
+        completed = run_command(
+            argv,
+            cwd=runtime.cwd,
+            timeout=runtime.config.timeout,
+            sudo_password=runtime.sudo_password,
+        )
         success = completed.returncode == 0
         summary = "Listening ports listed" if success else "Port query failed"
         return ToolResult(success, summary, completed.stdout, completed.stderr, completed.returncode)
@@ -301,6 +312,7 @@ class ServiceStatusTool(BaseTool):
             ["systemctl", "status", service, "--no-pager", "--lines=20"],
             cwd=runtime.cwd,
             timeout=runtime.config.timeout,
+            sudo_password=runtime.sudo_password,
         )
         success = completed.returncode == 0
         summary = f"Service status collected for {service}" if success else f"Service status failed for {service}"
@@ -385,7 +397,12 @@ def _normalize_desktop_name(value: str | None) -> str | None:
 
 
 def _read_process_names(runtime: ToolRuntime) -> set[str]:
-    completed = run_command(["ps", "-e", "-o", "comm="], cwd=runtime.cwd, timeout=runtime.config.timeout)
+    completed = run_command(
+        ["ps", "-e", "-o", "comm="],
+        cwd=runtime.cwd,
+        timeout=runtime.config.timeout,
+        sudo_password=runtime.sudo_password,
+    )
     if completed.returncode != 0:
         return set()
     return {line.strip() for line in completed.stdout.splitlines() if line.strip()}
@@ -398,6 +415,7 @@ def _read_loginctl_session(session_id: str | None, runtime: ToolRuntime) -> dict
         ["loginctl", "show-session", session_id, "-p", "Type", "-p", "Desktop", "-p", "Name"],
         cwd=runtime.cwd,
         timeout=runtime.config.timeout,
+        sudo_password=runtime.sudo_password,
     )
     if completed.returncode != 0:
         return {}

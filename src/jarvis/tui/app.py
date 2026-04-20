@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
@@ -308,6 +308,81 @@ class ConfigScreen(ModalScreen[ConfigUpdate | UpdateRequest | None]):
 
     def action_update(self) -> None:
         self.dismiss(UpdateRequest(repo_url=UPDATE_REPO_URL))
+
+
+class SudoPasswordScreen(ModalScreen[str | None]):
+    CSS = """
+    SudoPasswordScreen {
+        align: center middle;
+    }
+
+    #sudo-dialog {
+        width: 72;
+        height: auto;
+        border: round #3a3a3a;
+        background: #161616;
+        padding: 1 2;
+    }
+
+    #sudo-title {
+        text-style: bold;
+        margin-bottom: 1;
+    }
+
+    #sudo-hint {
+        color: #bfbfbf;
+        margin-bottom: 1;
+    }
+
+    #sudo-error {
+        color: #d9a441;
+        min-height: 1;
+        margin-top: 1;
+    }
+
+    #sudo-actions {
+        height: auto;
+        margin-top: 1;
+    }
+    """
+
+    BINDINGS = [Binding("escape", "cancel", "Cancelar"), Binding("enter", "submit", "Enviar")]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="sudo-dialog"):
+            yield Static("Contraseña de administrador", id="sudo-title")
+            yield Static(
+                "Este paso usa sudo. La contraseña se usará solo para este comando y no se guarda.",
+                id="sudo-hint",
+            )
+            yield Input("", id="sudo-password", password=True)
+            yield Static("", id="sudo-error")
+            with Horizontal(id="sudo-actions"):
+                yield Button("Continuar", id="sudo-submit", variant="success")
+                yield Button("Cancelar", id="sudo-cancel", variant="default")
+
+    def on_mount(self) -> None:
+        self.query_one("#sudo-password", Input).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "sudo-password":
+            self.action_submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "sudo-submit":
+            self.action_submit()
+        elif event.button.id == "sudo-cancel":
+            self.action_cancel()
+
+    def action_submit(self) -> None:
+        password = self.query_one("#sudo-password", Input).value
+        if not password:
+            self.query_one("#sudo-error", Static).update("Escribe la contraseña o cancela.")
+            return
+        self.dismiss(password)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class JarvisTextualApp(App[None]):
@@ -724,7 +799,51 @@ class JarvisTextualApp(App[None]):
             else:
                 self._feedback("Has cancelado la ejecución. No toco nada.", kind="warning")
                 self._update_status("Ejecución cancelada.\n\nEl plan queda visible por si quieres ajustarlo.")
+        if confirmed and _prepared_requires_sudo_password(prepared):
+            self._set_busy(False)
+            self._feedback("Este paso requiere sudo. Necesito la contraseña para ejecutarlo una sola vez.", kind="muted")
+            self.push_screen(
+                SudoPasswordScreen(),
+                lambda password: self._on_sudo_password_screen_closed(password, prepared, runtime, pending_kind),
+            )
+            return
         self._execute_prepared(prepared, runtime, confirmed)
+
+    def _on_sudo_password_screen_closed(
+        self,
+        password: str | None,
+        prepared: PreparedAction,
+        runtime: RuntimeOptions,
+        pending_kind: str,
+    ) -> None:
+        if password is None:
+            self.pending_prepared = prepared
+            self.pending_runtime = runtime
+            self.pending_kind = pending_kind
+            if pending_kind == "continue":
+                self._set_confirmation_labels("Continuar", "Detener")
+                self._set_confirmation_hint(
+                    "Hay más pasos listos. Pulsa Continuar (o Ctrl+Y) para seguir sin perder contexto."
+                )
+            elif pending_kind == "policy_override":
+                self._set_confirmation_labels("Ejecutar igual", "Cancelar")
+                self._set_confirmation_hint(
+                    "Acción bloqueada: revisa el comando y confirma si quieres ejecutar bajo tu responsabilidad."
+                )
+            else:
+                self._set_confirmation_labels("Confirmar", "Cancelar")
+                self._set_confirmation_hint(
+                    "Confirmación necesaria para ejecutar el plan. Puedes usar botones o Ctrl+Y/Ctrl+N."
+                )
+            self._toggle_confirmation(True)
+            self._set_busy(False)
+            self._feedback("Cancelaste la contraseña de sudo. No ejecuté el paso.", kind="warning")
+            self._update_status("Ejecución pausada.\n\nEl paso sigue pendiente para que puedas confirmar de nuevo.")
+            return
+        self._feedback("Contraseña recibida. Ejecutando el paso con sudo.", kind="muted")
+        secured_runtime = replace(runtime, sudo_password=password)
+        self._set_busy(True)
+        self._execute_prepared(prepared, secured_runtime, confirmed=True)
 
     @work(thread=True, exclusive=True, exit_on_error=False)
     def _plan_request(self, user_message: str, runtime: RuntimeOptions) -> None:
@@ -1178,6 +1297,19 @@ def _plan_payload_from_result(result: InteractionResult) -> dict[str, Any]:
             "command_preview": result.continuation_command_preview,
         }
     return payload
+
+
+def _prepared_requires_sudo_password(prepared: PreparedAction) -> bool:
+    if prepared.plan.selected_tool == "tool_package_install":
+        return True
+    if prepared.plan.selected_tool == "tool_run_shell_command":
+        argv = prepared.plan.tool_args.get("argv")
+        if isinstance(argv, list) and argv and str(argv[0]) == "sudo":
+            return True
+    preview = prepared.command_preview or prepared.plan.command_preview or ""
+    if isinstance(preview, str) and preview.strip().startswith("sudo "):
+        return True
+    return False
 
 
 def _humanize_result(result: InteractionResult) -> str:

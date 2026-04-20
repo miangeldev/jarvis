@@ -86,6 +86,7 @@ class RuntimeOptions:
     cwd: Path
     assume_yes: bool = False
     suggest_only: bool = False
+    sudo_password: str | None = field(default=None, repr=False)
     conversation_context: dict[str, Any] = field(default_factory=dict)
     follow_up_context: list[dict[str, Any]] = field(default_factory=list)
     session_id: str = field(default_factory=lambda: datetime.now(UTC).strftime("%Y%m%d%H%M%S"))

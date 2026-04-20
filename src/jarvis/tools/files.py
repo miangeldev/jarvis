@@ -257,7 +257,12 @@ class OpenPathTool(BaseTool):
 
     def run(self, args: dict[str, Any], runtime: ToolRuntime) -> ToolResult:
         path = resolve_path(require_str(args, "path"), runtime.cwd)
-        completed = run_command(["xdg-open", str(path)], cwd=runtime.cwd, timeout=runtime.config.timeout)
+        completed = run_command(
+            ["xdg-open", str(path)],
+            cwd=runtime.cwd,
+            timeout=runtime.config.timeout,
+            sudo_password=runtime.sudo_password,
+        )
         success = completed.returncode == 0
         summary = f"Opened {path}" if success else f"Failed to open {path}"
         return ToolResult(success, summary, completed.stdout, completed.stderr, completed.returncode)

@@ -102,6 +102,13 @@ Rules:
 - Once the task is complete, set task_complete=true. If no further execution is needed, use tool_explain_only for the final step.
 - If the user explicitly asks for suggestion only, choose mode=suggest_only.
 - If the task appears command-line solvable but no dedicated tool is available, prefer tool_run_shell_command with a direct argv list rather than inventing a nonexistent tool.
+- If recent_context shows a failed execution (returncode != 0 or stderr), avoid repeating the same failing command unchanged.
+- For distro/package-manager mismatches (for example apt-get on Arch or pacman on Debian), replan with an alternative command/tool suitable for the detected system.
+- If a required command is missing, prefer recovering in this order:
+  1) use an available equivalent command/tool,
+  2) if no equivalent exists, propose/install the missing package with the proper package manager (needs_confirmation=true),
+  3) if installation is not possible, return tool_explain_only with exact next steps for the user.
+- When recent_context includes hint=automatic_recovery_retry, prioritize a concrete recovery step over generic explanations.
 - Use risk_level=critical for destructive actions such as delete, package install, sudo, service restarts, or writing in sensitive locations.
 - Use needs_confirmation=true for high-risk or destructive actions.
 - Keep tool_args minimal and specific.

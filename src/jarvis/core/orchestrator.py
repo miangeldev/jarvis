@@ -21,6 +21,7 @@ from jarvis.tools.base import ToolRegistry, ToolRuntime
 ConfirmationHandler = Callable[[ActionPlan, PolicyDecision, str | None], bool]
 ProgressHandler = Callable[[dict[str, object]], None]
 MAX_CHAIN_STEPS = 6
+MAX_FAILURE_RECOVERY_STEPS = 2
 
 
 class Orchestrator:
@@ -72,6 +73,7 @@ class Orchestrator:
         current_runtime = runtime
         current_prepared = prepared
         current_confirmed = confirmed
+        failure_recovery_attempts = 0
         last_interaction: InteractionResult | None = None
 
         for iteration in range(MAX_CHAIN_STEPS):
@@ -110,13 +112,19 @@ class Orchestrator:
                     }
                 )
 
-            should_continue = (
+            continue_after_success = (
                 current_confirmed
                 and interaction.executed
                 and interaction.returncode == 0
                 and not interaction.blocked
                 and not interaction.plan.task_complete
             )
+            continue_after_failure = self._should_retry_failed_step(
+                interaction=interaction,
+                runtime=current_runtime,
+                failure_recovery_attempts=failure_recovery_attempts,
+            )
+            should_continue = continue_after_success or continue_after_failure
             if not should_continue:
                 interaction.trace = trace
                 interaction.assistant_response = self._compose_response(interaction)
@@ -124,22 +132,44 @@ class Orchestrator:
                 return interaction
 
             if progress is not None:
+                if continue_after_failure:
+                    retry_number = failure_recovery_attempts + 1
+                    summary = (
+                        f"Paso {step_number} falló (exit {interaction.returncode}). "
+                        f"Intentaré una alternativa automática ({retry_number}/{MAX_FAILURE_RECOVERY_STEPS})."
+                    )
+                else:
+                    summary = "Paso completado. Voy a planificar el siguiente para cerrar la tarea."
                 progress(
                     {
                         "stage": "replan",
                         "step": step_number,
-                        "summary": "Paso completado. Voy a planificar el siguiente para cerrar la tarea.",
+                        "summary": summary,
                     }
                 )
 
             next_memory = SessionMemory.from_context_dict(current_runtime.conversation_context)
             next_memory.remember_turn(interaction.plan.user_message, interaction, current_runtime.cwd)
+            next_follow_up_context = [*current_runtime.follow_up_context, interaction.to_follow_up_context()]
+            if continue_after_failure:
+                failure_recovery_attempts += 1
+                next_follow_up_context.append(
+                    {
+                        "hint": "automatic_recovery_retry",
+                        "attempt": failure_recovery_attempts,
+                        "max_attempts": MAX_FAILURE_RECOVERY_STEPS,
+                        "last_returncode": interaction.returncode,
+                        "last_summary": interaction.summary,
+                    }
+                )
+            else:
+                failure_recovery_attempts = 0
             next_runtime = RuntimeOptions(
                 cwd=current_runtime.cwd,
                 assume_yes=current_runtime.assume_yes,
                 suggest_only=current_runtime.suggest_only,
                 conversation_context=next_memory.to_context_dict(),
-                follow_up_context=[*current_runtime.follow_up_context, interaction.to_follow_up_context()][-6:],
+                follow_up_context=next_follow_up_context[-6:],
                 session_id=current_runtime.session_id,
             )
             next_prepared = self.prepare(interaction.plan.user_message, next_runtime)
@@ -329,7 +359,14 @@ class Orchestrator:
         else:
             executed = True
             try:
-                result = tool.run(plan.tool_args, ToolRuntime(runtime.cwd, self.policy.config)) if tool else None
+                result = (
+                    tool.run(
+                        plan.tool_args,
+                        ToolRuntime(runtime.cwd, self.policy.config, sudo_password=runtime.sudo_password),
+                    )
+                    if tool
+                    else None
+                )
                 if result is None:
                     summary = "Planner selected no executable tool."
                     returncode = 1
@@ -416,6 +453,29 @@ class Orchestrator:
         )
         paused.assistant_response = self._compose_response(paused)
         return paused
+
+    def _should_retry_failed_step(
+        self,
+        *,
+        interaction: InteractionResult,
+        runtime: RuntimeOptions,
+        failure_recovery_attempts: int,
+    ) -> bool:
+        if failure_recovery_attempts >= MAX_FAILURE_RECOVERY_STEPS:
+            return False
+        if runtime.suggest_only:
+            return False
+        if interaction.plan.mode == ExecutionMode.SUGGEST_ONLY:
+            return False
+        if not interaction.executed:
+            return False
+        if interaction.blocked:
+            return False
+        if interaction.returncode == 0:
+            return False
+        if interaction.plan.selected_tool == "tool_explain_only":
+            return False
+        return True
 
     def _compose_response(self, interaction: InteractionResult) -> str:
         if self.responder is not None:

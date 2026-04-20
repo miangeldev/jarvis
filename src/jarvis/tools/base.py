@@ -26,6 +26,7 @@ class ToolSpec:
 class ToolRuntime:
     cwd: Path
     config: AppConfig
+    sudo_password: str | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -92,12 +93,28 @@ def run_command(
     *,
     cwd: Path | None = None,
     timeout: float = 30.0,
+    sudo_password: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    effective_argv = list(argv)
+    command_input: str | None = None
+    if effective_argv and effective_argv[0] == "sudo":
+        if sudo_password:
+            has_password_mode = any(arg == "-S" or str(arg).startswith("-S") for arg in effective_argv[1:])
+            if not has_password_mode:
+                effective_argv = ["sudo", "-S", "-p", "", *effective_argv[1:]]
+            command_input = f"{sudo_password}\n"
+        else:
+            has_non_interactive = any(arg == "-n" or str(arg).startswith("-n") for arg in effective_argv[1:])
+            has_password_mode = any(arg == "-S" or str(arg).startswith("-S") for arg in effective_argv[1:])
+            if not has_non_interactive and not has_password_mode:
+                effective_argv = ["sudo", "-n", *effective_argv[1:]]
+
     return subprocess.run(
-        argv,
+        effective_argv,
         cwd=cwd,
         capture_output=True,
         text=True,
+        input=command_input,
         timeout=timeout,
         check=False,
     )
@@ -127,4 +144,3 @@ def require_list_of_str(args: dict[str, Any], key: str) -> list[str]:
     if not isinstance(value, list) or not value or not all(isinstance(item, str) and item for item in value):
         raise ValueError(f"Missing list[str] argument: {key}")
     return value
-

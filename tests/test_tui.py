@@ -16,6 +16,7 @@ from jarvis.tui.app import (
     _is_duplicate_paste,
     _looks_like_recent_duplicate_in_value,
     _normalize_pasted_prompt_text,
+    _prepared_requires_sudo_password,
     _same_repository_remote,
     _should_suppress_duplicate_key_stream,
 )
@@ -29,22 +30,21 @@ class StaticPlanner:
         return self._plan
 
 
-def make_plan() -> ActionPlan:
-    return ActionPlan.from_dict(
-        "mensaje",
-        {
-            "intent": "system-info",
-            "risk_level": "low",
-            "mode": "info",
-            "task_complete": True,
-            "explanation": "inspect system details",
-            "proposed_steps": ["collect local info"],
-            "command_preview": None,
-            "needs_confirmation": False,
-            "selected_tool": "tool_system_info",
-            "tool_args": {},
-        },
-    )
+def make_plan(**overrides) -> ActionPlan:
+    payload = {
+        "intent": "system-info",
+        "risk_level": "low",
+        "mode": "info",
+        "task_complete": True,
+        "explanation": "inspect system details",
+        "proposed_steps": ["collect local info"],
+        "command_preview": None,
+        "needs_confirmation": False,
+        "selected_tool": "tool_system_info",
+        "tool_args": {},
+    }
+    payload.update(overrides)
+    return ActionPlan.from_dict("mensaje", payload)
 
 
 @pytest.mark.anyio
@@ -146,6 +146,45 @@ async def test_prompt_confirm_commands_work_without_buttons(tmp_path) -> None:
 
 def test_prompt_paste_normalization_keeps_all_lines() -> None:
     assert _normalize_pasted_prompt_text("línea uno\nlínea dos\n\nlínea tres") == "línea uno línea dos línea tres"
+
+
+def test_prepared_requires_sudo_password_for_package_install() -> None:
+    prepared = PreparedAction(
+        plan=make_plan(selected_tool="tool_package_install", tool_args={"packages": ["ripgrep"]}),
+        effective_risk=RiskLevel.CRITICAL,
+        needs_confirmation=True,
+        warnings=[],
+        blocked=False,
+        command_preview="sudo apt-get install -y ripgrep",
+    )
+
+    assert _prepared_requires_sudo_password(prepared) is True
+
+
+def test_prepared_requires_sudo_password_for_run_shell_sudo() -> None:
+    prepared = PreparedAction(
+        plan=make_plan(selected_tool="tool_run_shell_command", tool_args={"argv": ["sudo", "apt-get", "update"]}),
+        effective_risk=RiskLevel.CRITICAL,
+        needs_confirmation=True,
+        warnings=[],
+        blocked=False,
+        command_preview="sudo apt-get update",
+    )
+
+    assert _prepared_requires_sudo_password(prepared) is True
+
+
+def test_prepared_requires_sudo_password_false_for_regular_command() -> None:
+    prepared = PreparedAction(
+        plan=make_plan(selected_tool="tool_run_shell_command", tool_args={"argv": ["ls", "-la"]}),
+        effective_risk=RiskLevel.LOW,
+        needs_confirmation=False,
+        warnings=[],
+        blocked=False,
+        command_preview="ls -la",
+    )
+
+    assert _prepared_requires_sudo_password(prepared) is False
 
 
 def test_prompt_paste_normalization_dedupes_concatenated_wrapped_url() -> None:

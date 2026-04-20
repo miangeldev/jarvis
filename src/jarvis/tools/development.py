@@ -42,6 +42,7 @@ class GitStatusTool(BaseTool):
             ["git", "-C", str(path), "status", "--short", "--branch"],
             cwd=runtime.cwd,
             timeout=runtime.config.timeout,
+            sudo_password=runtime.sudo_password,
         )
         success = completed.returncode == 0
         summary = f"Git status collected for {path}" if success else f"Git status failed for {path}"
@@ -130,7 +131,7 @@ class RunShellCommandTool(BaseTool):
     def run(self, args: dict[str, Any], runtime: ToolRuntime) -> ToolResult:
         argv = require_list_of_str(args, "argv")
         cwd = resolve_path(args.get("cwd", runtime.cwd), runtime.cwd)
-        completed = run_command(argv, cwd=cwd, timeout=runtime.config.timeout)
+        completed = run_command(argv, cwd=cwd, timeout=runtime.config.timeout, sudo_password=runtime.sudo_password)
         success = completed.returncode == 0
         summary = f"Command finished with exit code {completed.returncode}"
         return ToolResult(success, summary, completed.stdout, completed.stderr, completed.returncode)
@@ -155,7 +156,12 @@ class JournalctlQueryTool(BaseTool):
 
     def run(self, args: dict[str, Any], runtime: ToolRuntime) -> ToolResult:
         argv = self._build_argv(args)
-        completed = run_command(argv, cwd=runtime.cwd, timeout=runtime.config.timeout)
+        completed = run_command(
+            argv,
+            cwd=runtime.cwd,
+            timeout=runtime.config.timeout,
+            sudo_password=runtime.sudo_password,
+        )
         success = completed.returncode == 0
         summary = "Journalctl query completed" if success else "Journalctl query failed"
         return ToolResult(success, summary, completed.stdout, completed.stderr, completed.returncode)
@@ -187,7 +193,12 @@ class PackageInstallTool(BaseTool):
     def run(self, args: dict[str, Any], runtime: ToolRuntime) -> ToolResult:
         packages = require_list_of_str(args, "packages")
         argv = self._build_argv(packages)
-        completed = run_command(argv, cwd=runtime.cwd, timeout=runtime.config.timeout)
+        completed = run_command(
+            argv,
+            cwd=runtime.cwd,
+            timeout=runtime.config.timeout,
+            sudo_password=runtime.sudo_password,
+        )
         success = completed.returncode == 0
         summary = "Package installation completed" if success else "Package installation failed"
         return ToolResult(success, summary, completed.stdout, completed.stderr, completed.returncode)
