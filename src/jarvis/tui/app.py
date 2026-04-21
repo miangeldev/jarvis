@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import io
+import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -9,8 +12,9 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 from textual import events
 from textual import work
@@ -24,9 +28,13 @@ from textual.widgets import Button, Checkbox, Collapsible, Footer, Header, Input
 from jarvis.config import AppConfig, save_config
 from jarvis.core import ExecutionMode, Orchestrator, RuntimeOptions, SessionMemory
 from jarvis.core.models import InteractionResult, PreparedAction, RiskLevel
+from jarvis.tools.base import run_command, terminate_all_running_commands
 
 
 UPDATE_REPO_URL = "https://github.com/miangeldev/jarvis"
+IMAGE_URL_RE = re.compile(r"https?://[^\s<>\"]+\.(?:png|jpe?g|gif|webp|bmp|svg|avif)(?:\?[^\s<>\"]*)?", re.IGNORECASE)
+IMAGE_DOWNLOAD_TIMEOUT_SECONDS = 8.0
+IMAGE_DOWNLOAD_MAX_BYTES = 8 * 1024 * 1024
 
 
 class PromptInput(Input):
@@ -45,8 +53,13 @@ class PromptInput(Input):
         self._insert_paste_text(event.text)
         event.stop()
 
+    def on_paste(self, event: events.Paste) -> None:
+        self._insert_paste_text(event.text)
+        event.stop()
+
     def action_paste(self) -> None:
-        self._insert_paste_text(self.app.clipboard)
+        clipboard = self.app.clipboard or ""
+        self._insert_paste_text(clipboard)
 
     def _insert_paste_text(self, text: str) -> None:
         normalized = _normalize_pasted_prompt_text(text)
@@ -135,6 +148,12 @@ class UpdateCompleted(Message):
         super().__init__()
 
 
+class UpdateCheckCompleted(Message):
+    def __init__(self, result: "UpdateCheckResult") -> None:
+        self.result = result
+        super().__init__()
+
+
 @dataclass(slots=True)
 class ConfigUpdate:
     config: AppConfig
@@ -153,6 +172,18 @@ class SelfUpdateResult:
     stdout: str = ""
     stderr: str = ""
     repo_root: str = ""
+
+
+@dataclass(slots=True)
+class UpdateCheckResult:
+    checked: bool
+    update_available: bool
+    summary: str
+    local_ref: str = ""
+    remote_ref: str = ""
+    branch: str = ""
+    repo_root: str = ""
+    error: str = ""
 
 
 class ConfigScreen(ModalScreen[ConfigUpdate | UpdateRequest | None]):
@@ -178,6 +209,12 @@ class ConfigScreen(ModalScreen[ConfigUpdate | UpdateRequest | None]):
     .config-label {
         color: #bfbfbf;
         margin-top: 1;
+    }
+
+    .config-help {
+        color: #8f8f8f;
+        text-style: dim;
+        margin: 0 0 0 1;
     }
 
     .config-input {
@@ -216,51 +253,118 @@ class ConfigScreen(ModalScreen[ConfigUpdate | UpdateRequest | None]):
             with VerticalScroll(id="config-scroll"):
                 yield Static("Provider", classes="config-label")
                 yield Input(self.config.provider, id="cfg-provider", classes="config-input")
+                yield Static("Proveedor remoto para el modelo (normalmente openai-compatible).", classes="config-help")
                 yield Static("API key", classes="config-label")
                 yield Input(self.config.api_key or "", id="cfg-api-key", password=True, classes="config-input")
+                yield Static("Clave usada para autenticar las solicitudes al modelo.", classes="config-help")
                 yield Static("Base URL", classes="config-label")
                 yield Input(self.config.base_url, id="cfg-base-url", classes="config-input")
+                yield Static("Endpoint base de la API compatible con OpenAI.", classes="config-help")
                 yield Static("Modelo", classes="config-label")
                 yield Input(self.config.model, id="cfg-model", classes="config-input")
+                yield Static("Nombre del modelo remoto que planifica y redacta respuestas.", classes="config-help")
                 yield Static("Timeout (segundos)", classes="config-label")
                 yield Input(str(self.config.timeout), id="cfg-timeout", classes="config-input")
+                yield Static("Tiempo máximo para comandos locales y llamadas de red.", classes="config-help")
                 yield Static("Shell", classes="config-label")
                 yield Input(self.config.shell, id="cfg-shell", classes="config-input")
+                yield Static("Shell preferido para operaciones locales y entorno de ejecución.", classes="config-help")
+                yield Static("Max chain steps", classes="config-label")
+                yield Input(str(self.config.max_chain_steps), id="cfg-max-chain-steps", classes="config-input")
+                yield Static("Máximo de pasos encadenados antes de pausar para decisión.", classes="config-help")
+                yield Static("Max recovery retries", classes="config-label")
+                yield Input(
+                    str(self.config.max_failure_recovery_steps),
+                    id="cfg-max-failure-recovery-steps",
+                    classes="config-input",
+                )
+                yield Static("Intentos automáticos de recuperación ante fallo por paso.", classes="config-help")
+                yield Static("Max replans per task", classes="config-label")
+                yield Input(
+                    str(self.config.max_replans_per_task),
+                    id="cfg-max-replans-per-task",
+                    classes="config-input",
+                )
+                yield Static("Límite de replans para evitar bucles improductivos.", classes="config-help")
+                yield Static("Max alternative strategies", classes="config-label")
+                yield Input(
+                    str(self.config.max_alternative_strategies),
+                    id="cfg-max-alternative-strategies",
+                    classes="config-input",
+                )
+                yield Static("Cantidad máxima de estrategias distintas de recuperación.", classes="config-help")
+                yield Static("Max phase seconds", classes="config-label")
+                yield Input(str(self.config.max_phase_seconds), id="cfg-max-phase-seconds", classes="config-input")
+                yield Static("Tiempo máximo de una fase antes de pausar con contexto intacto.", classes="config-help")
+                yield Static("Max destructive steps", classes="config-label")
+                yield Input(
+                    str(self.config.max_destructive_steps_per_chain),
+                    id="cfg-max-destructive-steps",
+                    classes="config-input",
+                )
+                yield Static(
+                    "Número de pasos alto/crítico consecutivos permitidos antes de pedir continuar.",
+                    classes="config-help",
+                )
                 yield Static("History dir", classes="config-label")
                 yield Input(str(self.config.history_dir), id="cfg-history-dir", classes="config-input")
+                yield Static("Directorio donde se guarda el historial técnico de interacciones.", classes="config-help")
                 yield Static("Allowed directories (separadas por coma)", classes="config-label")
                 yield Input(
                     _join_paths(self.config.allowed_directories),
                     id="cfg-allowed-directories",
                     classes="config-input",
                 )
+                yield Static("Rutas que Jarvis puede leer/escribir sin elevar advertencias.", classes="config-help")
                 yield Static("Protected directories (separadas por coma)", classes="config-label")
                 yield Input(
                     _join_paths(self.config.protected_directories),
                     id="cfg-protected-directories",
                     classes="config-input",
                 )
+                yield Static("Rutas sensibles que elevan riesgo o requieren confirmación.", classes="config-help")
                 yield Static("Command allowlist (separada por coma)", classes="config-label")
                 yield Input(
                     ", ".join(self.config.command_allowlist),
                     id="cfg-command-allowlist",
                     classes="config-input",
                 )
+                yield Static("Si no está vacía, solo permite prefijos de comando listados.", classes="config-help")
                 yield Static("Command denylist (separada por coma)", classes="config-label")
                 yield Input(
                     ", ".join(self.config.command_denylist),
                     id="cfg-command-denylist",
                     classes="config-input",
                 )
+                yield Static("Prefijos bloqueados de forma estricta (ej. rm, dd, reboot).", classes="config-help")
                 yield Checkbox("Verbose", value=self.config.verbose, id="cfg-verbose")
+                yield Static("Muestra más detalle técnico en modo texto plano.", classes="config-help")
                 yield Checkbox("Color", value=self.config.color, id="cfg-color")
+                yield Static("Activa color ANSI para mejorar legibilidad en terminal.", classes="config-help")
+                yield Checkbox("Lab mode (sin confirmaciones)", value=self.config.lab_mode, id="cfg-lab-mode")
+                yield Static(
+                    "Modo experimental: ejecuta y continúa pasos sin pedir confirmación manual.",
+                    classes="config-help",
+                )
+                yield Checkbox(
+                    "Confirmar barreras duras en lab mode",
+                    value=self.config.require_confirmation_for_hard_barriers_in_lab_mode,
+                    id="cfg-lab-hard-barriers",
+                )
+                yield Static(
+                    "Incluso en lab mode pedirá confirmación para sudo, borrados e instalaciones.",
+                    classes="config-help",
+                )
                 yield Checkbox(
                     "Confirmar acciones seguras",
                     value=self.config.confirm_safe_actions,
                     id="cfg-confirm-safe-actions",
                 )
+                yield Static("Pide confirmación incluso para acciones de bajo riesgo.", classes="config-help")
                 yield Checkbox("Paranoia mode", value=self.config.paranoia_mode, id="cfg-paranoia-mode")
+                yield Static("Eleva sensibilidad de seguridad y reduce tolerancia a riesgo.", classes="config-help")
                 yield Checkbox("JSON mode", value=self.config.json_mode, id="cfg-json-mode")
+                yield Static("Fuerza respuestas JSON del planificador cuando esté disponible.", classes="config-help")
             yield Static("", id="config-error")
             with Horizontal(id="config-actions"):
                 yield Button("Guardar", id="config-save", variant="success")
@@ -291,10 +395,26 @@ class ConfigScreen(ModalScreen[ConfigUpdate | UpdateRequest | None]):
                 timeout=float(self.query_one("#cfg-timeout", Input).value.strip() or "30.0"),
                 verbose=self.query_one("#cfg-verbose", Checkbox).value,
                 color=self.query_one("#cfg-color", Checkbox).value,
+                lab_mode=self.query_one("#cfg-lab-mode", Checkbox).value,
                 confirm_safe_actions=self.query_one("#cfg-confirm-safe-actions", Checkbox).value,
                 paranoia_mode=self.query_one("#cfg-paranoia-mode", Checkbox).value,
                 json_mode=self.query_one("#cfg-json-mode", Checkbox).value,
+                require_confirmation_for_hard_barriers_in_lab_mode=self.query_one(
+                    "#cfg-lab-hard-barriers", Checkbox
+                ).value,
                 shell=self.query_one("#cfg-shell", Input).value.strip() or "/bin/bash",
+                max_chain_steps=int(self.query_one("#cfg-max-chain-steps", Input).value.strip() or "8"),
+                max_failure_recovery_steps=int(
+                    self.query_one("#cfg-max-failure-recovery-steps", Input).value.strip() or "3"
+                ),
+                max_replans_per_task=int(self.query_one("#cfg-max-replans-per-task", Input).value.strip() or "8"),
+                max_alternative_strategies=int(
+                    self.query_one("#cfg-max-alternative-strategies", Input).value.strip() or "4"
+                ),
+                max_phase_seconds=float(self.query_one("#cfg-max-phase-seconds", Input).value.strip() or "240.0"),
+                max_destructive_steps_per_chain=int(
+                    self.query_one("#cfg-max-destructive-steps", Input).value.strip() or "2"
+                ),
                 history_dir=Path(self.query_one("#cfg-history-dir", Input).value.strip()).expanduser(),
                 allowed_directories=_split_paths(self.query_one("#cfg-allowed-directories", Input).value),
                 protected_directories=_split_paths(self.query_one("#cfg-protected-directories", Input).value),
@@ -471,6 +591,54 @@ class JarvisTextualApp(App[None]):
         margin-bottom: 1;
     }
 
+    #update-available {
+        display: none;
+        border: tall #3b3b3b;
+        background: #141414;
+        padding: 1;
+        margin-bottom: 1;
+    }
+
+    #update-available.visible {
+        display: block;
+    }
+
+    #update-summary {
+        color: #c9c9c9;
+        margin-bottom: 1;
+    }
+
+    #update-actions {
+        height: auto;
+    }
+
+    #web-image-panel {
+        display: none;
+        border: tall #3b3b3b;
+        background: #141414;
+        padding: 1;
+        margin-bottom: 1;
+    }
+
+    #web-image-panel.visible {
+        display: block;
+    }
+
+    #web-image-url {
+        color: #c9c9c9;
+        margin-bottom: 1;
+    }
+
+    #web-image-content {
+        height: auto;
+    }
+
+    .reference-image {
+        width: 100%;
+        height: auto;
+        min-height: 8;
+    }
+
     #composer {
         dock: bottom;
         height: 3;
@@ -518,6 +686,7 @@ class JarvisTextualApp(App[None]):
         Binding("ctrl+i", "toggle_info", "Info"),
         Binding("ctrl+r", "reuse_output", "Usar salida"),
         Binding("ctrl+g", "open_config", "Config"),
+        Binding("ctrl+k", "stop_all", "Detener"),
         Binding("ctrl+y", "confirm_pending", "Confirmar"),
         Binding("ctrl+n", "cancel_pending", "Cancelar"),
         Binding("ctrl+l", "focus_prompt", "Entrada"),
@@ -550,6 +719,7 @@ class JarvisTextualApp(App[None]):
         self.pending_kind = "confirm"
         self.last_result: InteractionResult | None = None
         self.result_history: list[InteractionResult] = []
+        self._stop_epoch = 0
         self.memory = SessionMemory()
         self.include_output_in_next_request = False
         self._chat_text = ""
@@ -559,6 +729,8 @@ class JarvisTextualApp(App[None]):
         self._technical_trace = "Sin trazas todavia."
         self._technical_stdout = "Sin salida."
         self._technical_stderr = "Sin errores."
+        self._image_support_enabled = _textual_image_supported()
+        self._update_check_result: UpdateCheckResult | None = None
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -584,6 +756,16 @@ class JarvisTextualApp(App[None]):
                 with Vertical(id="sidebar"):
                     yield Static("Qué estoy haciendo", classes="section-title")
                     yield Static("Listo para la siguiente instrucción.", id="status-summary")
+                    with Vertical(id="update-available"):
+                        yield Static("Actualización disponible", classes="section-title")
+                        yield Static("", id="update-summary")
+                        with Horizontal(id="update-actions"):
+                            yield Button("Actualizar ahora", id="update-now", variant="primary")
+                    with Vertical(id="web-image-panel"):
+                        yield Static("Imagen de referencia", classes="section-title")
+                        yield Static("", id="web-image-url")
+                        with Vertical(id="web-image-content"):
+                            yield Static("Sin imagen de referencia.", id="web-image-placeholder")
                     yield TextArea(
                         "",
                         id="feedback-log",
@@ -596,6 +778,7 @@ class JarvisTextualApp(App[None]):
                         yield Button("Info", id="toggle-info")
                         yield Button("Usar salida", id="reuse-output", disabled=True)
                         yield Button("Config", id="open-config")
+                        yield Button("Detener", id="stop-run", variant="warning")
             with Horizontal(id="confirm-bar"):
                 yield Static(
                     "Confirmación pendiente: usa botones, Ctrl+Y/Ctrl+N o /confirm /cancel.",
@@ -658,7 +841,10 @@ class JarvisTextualApp(App[None]):
         self.query_one("#prompt", Input).focus()
         self._sync_technical_shell()
         self._toggle_confirmation(False)
+        self._set_update_banner(None)
+        self._set_image_reference(None)
         self._feedback("Listo. Puedes preguntarme por el sistema, archivos o tareas de desarrollo.")
+        self._check_update_available_request()
         if self.initial_message:
             self.call_after_refresh(self._submit_initial_message)
 
@@ -678,6 +864,13 @@ class JarvisTextualApp(App[None]):
             self.action_reuse_output()
         elif button_id == "open-config":
             self.action_open_config()
+        elif button_id == "update-now":
+            self._feedback("Aplicando actualización desde GitHub…", kind="muted")
+            self._update_status("Actualizando Jarvis.\n\nVoy a descargar cambios y reinstalar en editable.")
+            self._set_busy(True)
+            self._run_self_update(UPDATE_REPO_URL)
+        elif button_id == "stop-run":
+            self.action_stop_all()
         elif button_id == "confirm":
             self._confirm_pending(True)
         elif button_id == "cancel":
@@ -708,6 +901,26 @@ class JarvisTextualApp(App[None]):
     def action_open_config(self) -> None:
         self.push_screen(ConfigScreen(self.config, self.config_path), self._on_config_closed)
 
+    def action_stop_all(self) -> None:
+        self._stop_epoch += 1
+        self.workers.cancel_all()
+        stopped = terminate_all_running_commands()
+        self.pending_prepared = None
+        self.pending_runtime = None
+        self.pending_kind = "confirm"
+        self.include_output_in_next_request = False
+        self._toggle_confirmation(False)
+        self._set_confirmation_labels("Confirmar", "Cancelar")
+        self._set_confirmation_hint(
+            "Confirmación pendiente: usa botones, Ctrl+Y/Ctrl+N o /confirm /cancel."
+        )
+        self._set_busy(False)
+        if stopped > 0:
+            self._feedback(f"Detuve la ejecución. Procesos terminados: {stopped}.", kind="warning")
+        else:
+            self._feedback("Detuve workers y limpieza de estado. No había procesos activos.", kind="muted")
+        self._update_status("Ejecución detenida.\n\nPuedes enviar una nueva instrucción.")
+
     def action_confirm_pending(self) -> None:
         if self.pending_prepared is None or self.busy:
             return
@@ -726,6 +939,7 @@ class JarvisTextualApp(App[None]):
     def _submit_prompt(self, force_suggest_only: bool | None = None) -> None:
         if self.busy:
             return
+        self._stop_epoch += 1
         prompt = self.query_one("#prompt", Input)
         message = prompt.value.strip()
         if not message:
@@ -799,7 +1013,19 @@ class JarvisTextualApp(App[None]):
             else:
                 self._feedback("Has cancelado la ejecución. No toco nada.", kind="warning")
                 self._update_status("Ejecución cancelada.\n\nEl plan queda visible por si quieres ajustarlo.")
-        if confirmed and _prepared_requires_sudo_password(prepared):
+        if confirmed:
+            self._execute_with_optional_sudo(prepared, runtime, pending_kind=pending_kind)
+            return
+        self._execute_prepared(prepared, runtime, confirmed=False)
+
+    def _execute_with_optional_sudo(
+        self,
+        prepared: PreparedAction,
+        runtime: RuntimeOptions,
+        *,
+        pending_kind: str,
+    ) -> None:
+        if _prepared_requires_sudo_password(prepared) and not runtime.sudo_password:
             self._set_busy(False)
             self._feedback("Este paso requiere sudo. Necesito la contraseña para ejecutarlo una sola vez.", kind="muted")
             self.push_screen(
@@ -807,7 +1033,8 @@ class JarvisTextualApp(App[None]):
                 lambda password: self._on_sudo_password_screen_closed(password, prepared, runtime, pending_kind),
             )
             return
-        self._execute_prepared(prepared, runtime, confirmed)
+        self._set_busy(True)
+        self._execute_prepared(prepared, runtime, confirmed=True)
 
     def _on_sudo_password_screen_closed(
         self,
@@ -817,6 +1044,11 @@ class JarvisTextualApp(App[None]):
         pending_kind: str,
     ) -> None:
         if password is None:
+            if self.config.lab_mode:
+                self._set_busy(False)
+                self._feedback("Cancelaste la contraseña de sudo. No ejecuté el paso.", kind="warning")
+                self._update_status("Ejecución cancelada.\n\nNo se ingresó contraseña para el paso con sudo.")
+                return
             self.pending_prepared = prepared
             self.pending_runtime = runtime
             self.pending_kind = pending_kind
@@ -856,11 +1088,13 @@ class JarvisTextualApp(App[None]):
 
     @work(thread=True, exclusive=True, exit_on_error=False)
     def _execute_prepared(self, prepared: PreparedAction, runtime: RuntimeOptions, confirmed: bool) -> None:
+        run_epoch = self._stop_epoch
         result = self.orchestrator.execute(
             prepared,
             runtime,
             confirmed=confirmed,
             progress=lambda payload: self.post_message(ExecutionProgress(payload)),
+            should_stop=lambda: self._stop_epoch != run_epoch,
         )
         self.post_message(ExecutionCompleted(result))
 
@@ -872,6 +1106,15 @@ class JarvisTextualApp(App[None]):
             timeout=max(45.0, self.config.timeout * 4),
         )
         self.post_message(UpdateCompleted(result))
+
+    @work(thread=True, exclusive=True, exit_on_error=False)
+    def _check_update_available_request(self) -> None:
+        result = _check_update_available(
+            repo_url=UPDATE_REPO_URL,
+            app_file=Path(__file__).resolve(),
+            timeout=max(15.0, self.config.timeout * 2),
+        )
+        self.post_message(UpdateCheckCompleted(result))
 
     def on_planning_failed(self, message: PlanningFailed) -> None:
         self._set_busy(False)
@@ -899,6 +1142,32 @@ class JarvisTextualApp(App[None]):
         if prepared.warnings:
             for warning in prepared.warnings:
                 self._feedback(warning, kind="warning")
+
+        lab_mode_candidate = (
+            self.config.lab_mode
+            and not message.runtime.suggest_only
+            and prepared.plan.mode != ExecutionMode.SUGGEST_ONLY
+            and prepared.plan.selected_tool != "tool_explain_only"
+        )
+        if lab_mode_candidate and self.orchestrator.can_auto_confirm(prepared, message.runtime):
+            self._feedback("Lab mode activo: ejecutaré el plan sin confirmación manual.", kind="muted")
+            if prepared.blocked:
+                self._feedback(
+                    "La política marcó este paso como bloqueado; aplico override automático por lab mode.",
+                    kind="warning",
+                )
+            self._update_status("Lab mode activo.\n\nEjecuto el plan sin pedir confirmación.")
+            self._execute_with_optional_sudo(
+                prepared,
+                message.runtime,
+                pending_kind="policy_override" if prepared.blocked else "confirm",
+            )
+            return
+        if lab_mode_candidate and prepared.needs_confirmation:
+            self._feedback(
+                "Lab mode está activo, pero este paso cae en una barrera dura y necesita confirmación explícita.",
+                kind="warning",
+            )
 
         if prepared.blocked:
             self.pending_prepared = prepared
@@ -991,21 +1260,37 @@ class JarvisTextualApp(App[None]):
         if self.memory.active_path and self.memory.active_path != previous_active_path:
             self._feedback(f"Contexto activo fijado en {self.memory.active_path}.", kind="muted")
         if result.continuation_available and result.continuation_prepared and result.continuation_runtime:
-            self.pending_prepared = result.continuation_prepared
-            self.pending_runtime = result.continuation_runtime
-            self.pending_kind = "continue"
-            self._set_confirmation_labels("Continuar", "Detener")
-            self._set_confirmation_hint(
-                "Hay más pasos listos. Pulsa Continuar (o Ctrl+Y) para seguir sin perder contexto."
-            )
-            self._set_busy(False)
-            self._toggle_confirmation(True)
             self._feedback(result.continuation_reason, kind="muted")
-            self._update_status(
-                "Cadena en pausa.\n\nPuedo continuar desde el siguiente paso sin perder el contexto."
-            )
+            if self.config.lab_mode:
+                self._feedback("Lab mode activo: continuaré automáticamente con el siguiente paso.", kind="muted")
+                self._update_status("Continuación automática.\n\nLab mode está activo y sigo con el siguiente paso.")
+                self.call_after_refresh(
+                    lambda: self._execute_with_optional_sudo(
+                        result.continuation_prepared,
+                        result.continuation_runtime,
+                        pending_kind="continue",
+                    )
+                )
+            else:
+                self.pending_prepared = result.continuation_prepared
+                self.pending_runtime = result.continuation_runtime
+                self.pending_kind = "continue"
+                self._set_confirmation_labels("Continuar", "Detener")
+                self._set_confirmation_hint(
+                    "Hay más pasos listos. Pulsa Continuar (o Ctrl+Y) para seguir sin perder contexto."
+                )
+                self._set_busy(False)
+                self._toggle_confirmation(True)
+                self._update_status(
+                    "Cadena en pausa.\n\nPuedo continuar desde el siguiente paso sin perder el contexto."
+                )
 
-        self._append_assistant_message(result.assistant_response or _humanize_result(result))
+        assistant_message = result.assistant_response or _humanize_result(result)
+        if self.config.lab_mode and result.continuation_available:
+            assistant_message = (
+                f"{result.summary}\n\nContinúo automáticamente en lab mode con el siguiente paso preparado."
+            )
+        self._append_assistant_message(assistant_message)
         self._update_technical_outputs(
             plan_text=json.dumps(_plan_payload_from_result(result), ensure_ascii=False, indent=2),
             context_text=json.dumps(self.memory.to_context_dict(), ensure_ascii=False, indent=2),
@@ -1013,6 +1298,7 @@ class JarvisTextualApp(App[None]):
             stdout=result.stdout or "Sin salida.",
             stderr=result.stderr or "Sin errores.",
         )
+        self._maybe_update_reference_image(result)
         if not result.continuation_available:
             self._update_status(_status_from_result(result))
 
@@ -1052,6 +1338,11 @@ class JarvisTextualApp(App[None]):
             stdout=result.stdout or "Sin salida.",
             stderr=result.stderr or "Sin errores.",
         )
+        self._check_update_available_request()
+
+    def on_update_check_completed(self, message: UpdateCheckCompleted) -> None:
+        self._update_check_result = message.result
+        self._set_update_banner(message.result)
 
     def on_execution_progress(self, message: ExecutionProgress) -> None:
         payload = message.payload
@@ -1087,21 +1378,21 @@ class JarvisTextualApp(App[None]):
                 current.append(self._technical_trace.strip())
             current.append(_format_trace_entry(trace_entry))
             self._technical_trace = "\n\n".join(current)
-            self._sync_text_area("#technical-trace", self._technical_trace)
+            self._sync_text_area("#technical-trace", self._technical_trace, autoscroll=True)
 
     def _append_user_message(self, message: str) -> None:
         self._chat_text = _append_block(self._chat_text, "Tú", message)
-        self._sync_text_area("#conversation-log", self._chat_text)
+        self._sync_text_area("#conversation-log", self._chat_text, autoscroll=True)
 
     def _append_assistant_message(self, message: str) -> None:
         self._chat_text = _append_block(self._chat_text, "Jarvis", message)
-        self._sync_text_area("#conversation-log", self._chat_text)
+        self._sync_text_area("#conversation-log", self._chat_text, autoscroll=True)
 
     def _feedback(self, message: str, *, kind: str = "muted") -> None:
         prefix = "[aviso] " if kind == "warning" else ""
         line = prefix + message
         self._feedback_text = self._feedback_text + ("\n" if self._feedback_text else "") + line
-        self._sync_text_area("#feedback-log", self._feedback_text)
+        self._sync_text_area("#feedback-log", self._feedback_text, autoscroll=True)
 
     def _update_status(self, text: str) -> None:
         self.query_one("#status-summary", Static).update(text)
@@ -1131,7 +1422,7 @@ class JarvisTextualApp(App[None]):
         self._technical_stderr = str(stderr)
         self._sync_text_area("#technical-plan", self._technical_plan)
         self._sync_text_area("#technical-context", self._technical_context)
-        self._sync_text_area("#technical-trace", self._technical_trace)
+        self._sync_text_area("#technical-trace", self._technical_trace, autoscroll=True)
         self._sync_text_area("#technical-stdout", self._technical_stdout)
         self._sync_text_area("#technical-stderr", self._technical_stderr)
 
@@ -1173,7 +1464,9 @@ class JarvisTextualApp(App[None]):
         self.query_one("#send", Button).disabled = busy
         self.query_one("#plan-only", Button).disabled = busy
         self.query_one("#open-config", Button).disabled = busy
+        self.query_one("#update-now", Button).disabled = busy
         self.query_one("#prompt", Input).disabled = busy
+        self.query_one("#stop-run", Button).disabled = False
         confirmation_enabled = self.pending_prepared is not None and not busy
         self.query_one("#confirm", Button).disabled = not confirmation_enabled
         self.query_one("#cancel", Button).disabled = not confirmation_enabled
@@ -1233,10 +1526,20 @@ class JarvisTextualApp(App[None]):
         current.timeout = config.timeout
         current.verbose = config.verbose
         current.color = config.color
+        current.lab_mode = config.lab_mode
         current.confirm_safe_actions = config.confirm_safe_actions
         current.paranoia_mode = config.paranoia_mode
         current.json_mode = config.json_mode
+        current.require_confirmation_for_hard_barriers_in_lab_mode = (
+            config.require_confirmation_for_hard_barriers_in_lab_mode
+        )
         current.shell = config.shell
+        current.max_chain_steps = config.max_chain_steps
+        current.max_failure_recovery_steps = config.max_failure_recovery_steps
+        current.max_replans_per_task = config.max_replans_per_task
+        current.max_alternative_strategies = config.max_alternative_strategies
+        current.max_phase_seconds = config.max_phase_seconds
+        current.max_destructive_steps_per_chain = config.max_destructive_steps_per_chain
         current.history_dir = config.history_dir
         current.allowed_directories = config.allowed_directories
         current.protected_directories = config.protected_directories
@@ -1245,12 +1548,86 @@ class JarvisTextualApp(App[None]):
         self.orchestrator.history.history_dir = current.history_dir
         self.orchestrator.history.history_dir.mkdir(parents=True, exist_ok=True)
 
-    def _sync_text_area(self, selector: str, text: str) -> None:
+    def _sync_text_area(self, selector: str, text: str, *, autoscroll: bool = False) -> None:
         text_area = self.query_one(selector, TextArea)
         text_area.load_text(text)
         line_count = text.count("\n")
         column = len(text.rsplit("\n", 1)[-1]) if text else 0
         text_area.move_cursor((line_count, column))
+        if autoscroll:
+            try:
+                text_area.scroll_end(animate=False)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _set_update_banner(self, result: UpdateCheckResult | None) -> None:
+        banner = self.query_one("#update-available", Vertical)
+        summary = self.query_one("#update-summary", Static)
+        if result is None:
+            banner.remove_class("visible")
+            summary.update("")
+            return
+        if result.update_available:
+            summary.update(result.summary)
+            banner.add_class("visible")
+            return
+        banner.remove_class("visible")
+        summary.update("")
+
+    def _maybe_update_reference_image(self, result: InteractionResult) -> None:
+        image_urls = _extract_reference_image_urls(result)
+        if not image_urls:
+            return
+        selected = _pick_renderable_reference_image(image_urls)
+        if selected is None:
+            self._set_image_reference(None)
+            first_host = urlparse(image_urls[0]).netloc or "fuente desconocida"
+            self._feedback(
+                (
+                    "Intenté varias imágenes de referencia, pero ninguna fue renderizable "
+                    f"(primera fuente: {first_host}). No mostraré panel de imagen en este resultado."
+                ),
+                kind="warning",
+            )
+            return
+        selected_url, selected_widget = selected
+        self._set_image_reference(selected_url, image_widget=selected_widget)
+
+    def _set_image_reference(
+        self,
+        image_url: str | None,
+        *,
+        image_widget: object | None = None,
+        error_hint: str | None = None,
+    ) -> None:
+        panel = self.query_one("#web-image-panel", Vertical)
+        url_label = self.query_one("#web-image-url", Static)
+        content = self.query_one("#web-image-content", Vertical)
+        for child in list(content.children):
+            child.remove()
+        if not image_url:
+            panel.remove_class("visible")
+            url_label.update("")
+            return
+        if not self._image_support_enabled:
+            panel.remove_class("visible")
+            url_label.update("")
+            return
+        url_label.update(f"Fuente: {image_url}")
+        if image_widget is None:
+            image_widget = _build_textual_image_widget(image_url)
+        if image_widget is not None:
+            content.mount(image_widget)
+        else:
+            content.mount(
+                Static(
+                    error_hint
+                    or "No pude renderizar la imagen en este terminal; dejo la referencia arriba."
+                )
+            )
+        panel.add_class("visible")
+        content.refresh(layout=True)
+        panel.refresh(layout=True)
 
 
 def _humanize_prepared(prepared: PreparedAction) -> str:
@@ -1260,10 +1637,18 @@ def _humanize_prepared(prepared: PreparedAction) -> str:
         RiskLevel.HIGH: "alto",
         RiskLevel.CRITICAL: "crítico",
     }
-    action = prepared.plan.explanation.rstrip(".")
+    uncertainty = prepared.plan.uncertainty_level.value
+    action = (prepared.plan.operational_goal or prepared.plan.explanation).rstrip(".")
     if prepared.needs_confirmation:
-        return f"He dejado listo el plan. El riesgo es {risk_map[prepared.effective_risk]} y necesito tu confirmación antes de seguir."
-    return f"Tengo un plan claro: {action}. El riesgo estimado es {risk_map[prepared.effective_risk]}."
+        return (
+            f"He dejado listo el plan hacia: {action}. "
+            f"Riesgo {risk_map[prepared.effective_risk]} con incertidumbre {uncertainty}; "
+            "necesito tu confirmación antes de seguir."
+        )
+    return (
+        f"Tengo un plan claro hacia: {action}. "
+        f"Riesgo estimado {risk_map[prepared.effective_risk]} e incertidumbre {uncertainty}."
+    )
 
 
 def _humanize_policy_blocked(prepared: PreparedAction) -> str:
@@ -1287,6 +1672,11 @@ def _plan_payload_from_result(result: InteractionResult) -> dict[str, Any]:
             "policy_overridden": result.policy_overridden,
             "command_preview": result.command_preview,
             "assistant_response": result.assistant_response,
+            "validation_passed": result.validation_passed,
+            "validation_notes": result.validation_notes,
+            "failure_type": result.failure_type.value,
+            "task_status": result.task_status.value,
+            "completion_reason": result.completion_reason,
         }
     }
     if result.continuation_available and result.continuation_prepared:
@@ -1316,6 +1706,13 @@ def _humanize_result(result: InteractionResult) -> str:
     if result.continuation_available:
         next_preview = f"\n\nSiguiente paso previsto: {result.continuation_command_preview}" if result.continuation_command_preview else ""
         return f"Lo último que hice fue: {result.summary}.{next_preview}\n\n{result.continuation_reason}"
+    if result.task_status.value == "partially_resolved":
+        return (
+            "Avancé la tarea, pero todavía no tengo evidencia completa para marcarla como cerrada. "
+            "Si quieres, ejecuto una validación adicional."
+        )
+    if result.task_status.value == "canceled":
+        return "Cancelé este paso y mantuve el contexto para continuar sin perder el hilo."
     if result.blocked:
         attempted = f"\n\nIntentaba ejecutar: {result.command_preview}" if result.command_preview else ""
         return (
@@ -1357,6 +1754,12 @@ def _humanize_result(result: InteractionResult) -> str:
 def _status_from_result(result: InteractionResult) -> str:
     if result.continuation_available:
         return "Cadena en pausa.\n\nPuedo continuar desde el siguiente paso sin perder el contexto."
+    if result.task_status.value == "partially_resolved":
+        return "Resultado parcial.\n\nSe completó parte de la tarea, pero falta validar el cierre."
+    if result.task_status.value == "canceled":
+        return "Cancelado.\n\nNo se ejecutaron más cambios y el contexto sigue cargado."
+    if result.task_status.value == "pending_decision":
+        return "Pendiente de decisión.\n\nTengo el siguiente paso listo cuando confirmes."
     if result.blocked:
         return "Acción bloqueada.\n\nNo se ha ejecutado nada."
     if result.returncode != 0:
@@ -1528,13 +1931,10 @@ def _update_from_github(
     stderr_parts: list[str] = []
 
     def run_cmd(argv: list[str], *, cmd_timeout: float = timeout) -> subprocess.CompletedProcess[str]:
-        completed = subprocess.run(
+        completed = run_command(
             argv,
             cwd=repo_root,
-            capture_output=True,
-            text=True,
             timeout=cmd_timeout,
-            check=False,
         )
         _append_command_output(stdout_parts, stderr_parts, argv, completed.stdout, completed.stderr)
         return completed
@@ -1676,6 +2076,367 @@ def _normalize_repository_identifier(remote: str) -> str:
     return normalized.rstrip("/")
 
 
+def _check_update_available(*, repo_url: str, app_file: Path, timeout: float) -> UpdateCheckResult:
+    repo_root = _detect_project_root(app_file)
+    if repo_root is None or not (repo_root / ".git").exists():
+        return UpdateCheckResult(
+            checked=False,
+            update_available=False,
+            summary="No hay un repositorio git local para verificar actualizaciones automáticas.",
+            repo_root=str(repo_root) if repo_root else "",
+        )
+    if shutil.which("git") is None:
+        return UpdateCheckResult(
+            checked=False,
+            update_available=False,
+            summary="No encontré `git`; no puedo comprobar actualizaciones.",
+            repo_root=str(repo_root),
+            error="git executable not found in PATH",
+        )
+
+    local_head = run_command(["git", "rev-parse", "HEAD"], cwd=repo_root, timeout=timeout)
+    if local_head.returncode != 0:
+        return UpdateCheckResult(
+            checked=False,
+            update_available=False,
+            summary="No pude leer el commit local para comparar actualizaciones.",
+            repo_root=str(repo_root),
+            error=local_head.stderr.strip(),
+        )
+    local_ref = local_head.stdout.strip()
+
+    branch_info = run_command(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root, timeout=timeout)
+    branch = branch_info.stdout.strip() if branch_info.returncode == 0 else "main"
+    if not branch or branch == "HEAD":
+        branch = "main"
+
+    remote_ref, used_branch = _resolve_remote_branch_ref(repo_url, branch, timeout=timeout)
+    if not remote_ref:
+        return UpdateCheckResult(
+            checked=False,
+            update_available=False,
+            summary="No pude consultar el remoto para verificar si hay actualización.",
+            local_ref=local_ref,
+            branch=branch,
+            repo_root=str(repo_root),
+            error="remote ref not found",
+        )
+
+    update_available = remote_ref != local_ref
+    if update_available:
+        summary = (
+            f"Hay cambios nuevos en `{used_branch}`. "
+            f"Local: {local_ref[:8]}  Remoto: {remote_ref[:8]}"
+        )
+    else:
+        summary = f"Tu copia local ya está al día en `{used_branch}` ({local_ref[:8]})."
+
+    return UpdateCheckResult(
+        checked=True,
+        update_available=update_available,
+        summary=summary,
+        local_ref=local_ref,
+        remote_ref=remote_ref,
+        branch=used_branch,
+        repo_root=str(repo_root),
+    )
+
+
+def _resolve_remote_branch_ref(repo_url: str, branch: str, *, timeout: float) -> tuple[str, str]:
+    candidates: list[str] = []
+    for candidate in [branch, "main", "master"]:
+        cleaned = candidate.strip()
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+    for candidate in candidates:
+        completed = run_command(
+            ["git", "ls-remote", repo_url, f"refs/heads/{candidate}"],
+            timeout=timeout,
+        )
+        if completed.returncode != 0:
+            continue
+        line = completed.stdout.strip().splitlines()
+        if not line:
+            continue
+        first = line[0].split()
+        if not first:
+            continue
+        return first[0].strip(), candidate
+    return "", branch
+
+
+def _textual_image_supported() -> bool:
+    return importlib.util.find_spec("textual_image") is not None
+
+
+def _query_textual_image_protocol_support() -> tuple[bool, bool]:
+    if not _textual_image_supported():
+        return (False, False)
+
+    stdin = getattr(sys, "stdin", None)
+    stdout = getattr(sys, "stdout", None)
+    if stdin is None or stdout is None:
+        return (False, False)
+    if not getattr(stdin, "isatty", lambda: False)() or not getattr(stdout, "isatty", lambda: False)():
+        return (False, False)
+
+    try:
+        from textual_image.renderable import sixel as sixel_renderable  # type: ignore[import-not-found]
+        from textual_image.renderable import tgp as tgp_renderable  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        return (False, False)
+
+    tgp_supported = False
+    sixel_supported = False
+
+    try:
+        tgp_supported = bool(tgp_renderable.query_terminal_support())
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        sixel_supported = bool(sixel_renderable.query_terminal_support())
+    except Exception:  # noqa: BLE001
+        pass
+
+    return (tgp_supported, sixel_supported)
+
+
+_TEXTUAL_IMAGE_TGP_SUPPORTED, _TEXTUAL_IMAGE_SIXEL_SUPPORTED = _query_textual_image_protocol_support()
+
+
+def _terminal_image_protocol_hint() -> str | None:
+    term = os.environ.get("TERM", "").casefold()
+    term_program = os.environ.get("TERM_PROGRAM", "").casefold()
+    colorterm = os.environ.get("COLORTERM", "").casefold()
+    blob = f"{term} {term_program} {colorterm}"
+
+    if os.environ.get("KITTY_WINDOW_ID") or "kitty" in blob:
+        return "tgp"
+    if any(token in blob for token in ("wezterm", "xterm", "konsole", "iterm", "foot", "tmux")):
+        return "sixel"
+    return None
+
+
+def _preferred_image_widget_protocols() -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add(protocol: str) -> None:
+        if protocol in seen:
+            return
+        seen.add(protocol)
+        ordered.append(protocol)
+
+    if _TEXTUAL_IMAGE_TGP_SUPPORTED:
+        add("tgp")
+    if _TEXTUAL_IMAGE_SIXEL_SUPPORTED:
+        add("sixel")
+
+    hint = _terminal_image_protocol_hint()
+    if hint == "tgp":
+        if "tgp" not in seen and _TEXTUAL_IMAGE_TGP_SUPPORTED:
+            add("tgp")
+        if "sixel" not in seen and _TEXTUAL_IMAGE_SIXEL_SUPPORTED:
+            add("sixel")
+    elif hint == "sixel":
+        if "sixel" not in seen and _TEXTUAL_IMAGE_SIXEL_SUPPORTED:
+            add("sixel")
+        if "tgp" not in seen and _TEXTUAL_IMAGE_TGP_SUPPORTED:
+            add("tgp")
+
+    for protocol in ("auto", "halfcell", "unicode"):
+        add(protocol)
+    return ordered
+
+
+def _load_textual_image_widget_classes() -> dict[str, object] | None:
+    try:
+        from textual_image.widget import HalfcellImage as TextualHalfcellImageWidget  # type: ignore[import-not-found]
+        from textual_image.widget import Image as TextualImageWidget  # type: ignore[import-not-found]
+        from textual_image.widget import SixelImage as TextualSixelImageWidget  # type: ignore[import-not-found]
+        from textual_image.widget import TGPImage as TextualTGPImageWidget  # type: ignore[import-not-found]
+        from textual_image.widget import UnicodeImage as TextualUnicodeImageWidget  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        return None
+
+    return {
+        "auto": TextualImageWidget,
+        "tgp": TextualTGPImageWidget,
+        "sixel": TextualSixelImageWidget,
+        "halfcell": TextualHalfcellImageWidget,
+        "unicode": TextualUnicodeImageWidget,
+    }
+
+
+def _fetch_image_bytes(image_url: str) -> bytes | None:
+    try:
+        request = Request(
+            image_url,
+            headers={
+                "User-Agent": "Jarvis/1.0 (+https://github.com/miangeldev/jarvis)",
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            },
+        )
+        with urlopen(request, timeout=IMAGE_DOWNLOAD_TIMEOUT_SECONDS) as response:  # noqa: S310
+            content_type = str(response.headers.get("Content-Type", "")).casefold()
+            if content_type and not content_type.startswith("image/"):
+                return None
+            payload = response.read(IMAGE_DOWNLOAD_MAX_BYTES + 1)
+    except Exception:  # noqa: BLE001
+        return None
+
+    if not payload or len(payload) > IMAGE_DOWNLOAD_MAX_BYTES:
+        return None
+    return payload
+
+
+def _resolve_image_source_factory(image_url: str) -> Callable[[], object] | None:
+    parsed = urlparse(image_url)
+    if parsed.scheme in {"http", "https"}:
+        image_bytes = _fetch_image_bytes(image_url)
+        if not image_bytes:
+            return None
+        try:
+            from PIL import Image as PILImage  # type: ignore[import-not-found]
+        except Exception:  # noqa: BLE001
+            return lambda: io.BytesIO(image_bytes)
+
+        def _image_factory() -> object:
+            with PILImage.open(io.BytesIO(image_bytes)) as opened_image:
+                return opened_image.copy()
+
+        return _image_factory
+    if image_url.strip():
+        return lambda: image_url
+    return None
+
+
+def _build_textual_image_widget(image_url: str):  # type: ignore[no-untyped-def]
+    widget_classes = _load_textual_image_widget_classes()
+    if not widget_classes:
+        return None
+
+    source_factory = _resolve_image_source_factory(image_url)
+    if source_factory is None:
+        return None
+
+    for protocol in _preferred_image_widget_protocols():
+        widget_class = widget_classes.get(protocol)
+        if widget_class is None:
+            continue
+        try:
+            image_widget = widget_class(source_factory(), classes="reference-image")  # type: ignore[misc]
+            if hasattr(image_widget, "styles"):
+                image_widget.styles.width = "100%"
+                image_widget.styles.height = "auto"
+                image_widget.styles.min_height = 8
+            return image_widget
+        except Exception:  # noqa: BLE001
+            continue
+
+    try:
+        from textual_image.widget import HalfcellImage as TextualHalfcellImageWidget  # type: ignore[import-not-found]
+
+        image_widget = TextualHalfcellImageWidget(source_factory(), classes="reference-image")
+        image_widget.styles.width = "100%"
+        image_widget.styles.height = "auto"
+        image_widget.styles.min_height = 8
+        return image_widget
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _extract_reference_image_url(result: InteractionResult) -> str | None:
+    urls = _extract_reference_image_urls(result)
+    if urls:
+        return urls[0]
+    return None
+
+
+def _extract_reference_image_urls(result: InteractionResult) -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(url: str) -> None:
+        clean = url.strip()
+        if not clean or not _looks_like_image_url(clean):
+            return
+        if clean in seen:
+            return
+        seen.add(clean)
+        candidates.append(clean)
+
+    if isinstance(result.data, dict):
+        images = result.data.get("images")
+        if isinstance(images, list):
+            for image in images:
+                if isinstance(image, dict):
+                    image_url = str(image.get("url", "")).strip()
+                    _add(image_url)
+                elif isinstance(image, str):
+                    image_url = image.strip()
+                    _add(image_url)
+    if result.plan.selected_tool == "tool_web_open" and isinstance(result.data, dict):
+        content_type = str(result.data.get("content_type", "")).casefold()
+        if content_type.startswith("image/"):
+            page_url = str(result.data.get("url", "")).strip()
+            _add(page_url)
+    sources: list[str] = []
+    sources.extend(_iter_text_values(result.data))
+    sources.extend(_iter_text_values(result.plan.tool_args))
+    for trace_entry in result.trace:
+        sources.extend(_iter_text_values(trace_entry))
+    sources.append(result.stdout)
+    sources.append(result.assistant_response)
+    sources.append(result.summary)
+    for source in sources:
+        if not source:
+            continue
+        for match in IMAGE_URL_RE.finditer(source):
+            _add(match.group(0))
+    return candidates
+
+
+def _pick_renderable_reference_image(
+    image_urls: list[str],
+    *,
+    builder: Callable[[str], object | None] | None = None,
+    max_candidates: int = 8,
+) -> tuple[str, object] | None:
+    if not image_urls:
+        return None
+    build = builder or _build_textual_image_widget
+    limit = max(1, max_candidates)
+    for candidate in image_urls[:limit]:
+        widget = build(candidate)
+        if widget is not None:
+            return candidate, widget
+    return None
+
+
+def _iter_text_values(value: Any) -> list[str]:
+    items: list[str] = []
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            items.append(text[:5000])
+        return items
+    if isinstance(value, dict):
+        for nested in value.values():
+            items.extend(_iter_text_values(nested))
+        return items
+    if isinstance(value, list):
+        for nested in value:
+            items.extend(_iter_text_values(nested))
+        return items
+    return items
+
+
+def _looks_like_image_url(url: str) -> bool:
+    return bool(IMAGE_URL_RE.search(url))
+
+
 def _format_trace(trace: list[dict[str, object]]) -> str:
     if not trace:
         return "Sin trazas todavía."
@@ -1688,6 +2449,9 @@ def _format_trace_entry(entry: dict[str, object]) -> str:
         f"Intent: {entry.get('intent')}",
         f"Tool: {entry.get('tool')}",
         f"Return code: {entry.get('returncode')}",
+        f"Task status: {entry.get('task_status')}",
+        f"Failure type: {entry.get('failure_type')}",
+        f"Validation: {entry.get('validation_passed')}",
         f"Resumen: {entry.get('summary')}",
     ]
     if entry.get("command_preview"):

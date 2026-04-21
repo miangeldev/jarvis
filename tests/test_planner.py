@@ -94,3 +94,30 @@ def test_planner_does_not_retry_when_plan_is_already_executable(tmp_path: Path) 
 
     assert plan.selected_tool == "tool_system_info"
     assert len(client.calls) == 1
+
+
+def test_planner_prompt_includes_active_task_frame_rules(tmp_path: Path) -> None:
+    client = SequencedClient([_plan_payload(selected_tool="tool_explain_only", mode="suggest_only")])
+    planner = RemotePlanner(client, build_registry(), AppConfig(allowed_directories=[tmp_path]))
+
+    planner.plan(
+        "continua",
+        RuntimeOptions(
+            cwd=tmp_path,
+            suggest_only=True,
+            conversation_context={
+                "active_task_frame": {
+                    "objective": "buscar, instalar y ejecutar",
+                    "required_actions": ["search", "install", "run"],
+                    "completed_actions": ["search"],
+                }
+            },
+        ),
+    )
+
+    system_prompt = client.calls[0]["system_prompt"]
+    user_payload = json.loads(client.calls[0]["user_prompt"])
+    assert "active_task_frame.required_actions" in system_prompt
+    assert "safe environment precheck" in system_prompt
+    assert "la imagen de la noticia" in system_prompt
+    assert user_payload["active_task_frame"]["required_actions"] == ["search", "install", "run"]

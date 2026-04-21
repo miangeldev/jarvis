@@ -45,10 +45,20 @@ def load_config(path: Path | None = None) -> AppConfig:
         timeout=float(data.get("timeout", os.getenv("JARVIS_TIMEOUT", 30.0))),
         verbose=_get_bool(data, "verbose", False),
         color=_get_bool(data, "color", True),
+        lab_mode=_get_bool(data, "lab_mode", False),
         confirm_safe_actions=_get_bool(data, "confirm_safe_actions", False),
         paranoia_mode=_get_bool(data, "paranoia_mode", False),
         json_mode=_get_bool(data, "json_mode", False),
+        require_confirmation_for_hard_barriers_in_lab_mode=_get_bool(
+            data, "require_confirmation_for_hard_barriers_in_lab_mode", True
+        ),
         shell=str(data.get("shell", "/bin/bash")),
+        max_chain_steps=int(data.get("max_chain_steps", 8)),
+        max_failure_recovery_steps=int(data.get("max_failure_recovery_steps", 3)),
+        max_replans_per_task=int(data.get("max_replans_per_task", 8)),
+        max_alternative_strategies=int(data.get("max_alternative_strategies", 4)),
+        max_phase_seconds=float(data.get("max_phase_seconds", 240.0)),
+        max_destructive_steps_per_chain=int(data.get("max_destructive_steps_per_chain", 2)),
         history_dir=_expand_path(data.get("history_dir", Path.home() / ".local" / "share" / "jarvis" / "history")),
         allowed_directories=_get_paths(data, "allowed_directories", [Path.home(), Path.cwd()]),
         protected_directories=_get_paths(
@@ -78,10 +88,21 @@ def _serialize_config(config: AppConfig) -> str:
         f"timeout = {config.timeout}",
         f"verbose = {_toml_bool(config.verbose)}",
         f"color = {_toml_bool(config.color)}",
+        f"lab_mode = {_toml_bool(config.lab_mode)}",
         f"confirm_safe_actions = {_toml_bool(config.confirm_safe_actions)}",
         f"paranoia_mode = {_toml_bool(config.paranoia_mode)}",
         f"json_mode = {_toml_bool(config.json_mode)}",
+        (
+            "require_confirmation_for_hard_barriers_in_lab_mode = "
+            f"{_toml_bool(config.require_confirmation_for_hard_barriers_in_lab_mode)}"
+        ),
         f'shell = {json.dumps(config.shell)}',
+        f"max_chain_steps = {int(config.max_chain_steps)}",
+        f"max_failure_recovery_steps = {int(config.max_failure_recovery_steps)}",
+        f"max_replans_per_task = {int(config.max_replans_per_task)}",
+        f"max_alternative_strategies = {int(config.max_alternative_strategies)}",
+        f"max_phase_seconds = {float(config.max_phase_seconds)}",
+        f"max_destructive_steps_per_chain = {int(config.max_destructive_steps_per_chain)}",
         f'history_dir = {json.dumps(str(config.history_dir))}',
         "",
         f"allowed_directories = {_toml_list([str(path) for path in config.allowed_directories])}",

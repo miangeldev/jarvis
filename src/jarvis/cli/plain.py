@@ -178,15 +178,23 @@ def _continue_chain_if_requested(
 ) -> tuple[Path, InteractionResult]:
     current = result
     current_cwd = cwd
+    auto_continue = orchestrator.policy.config.lab_mode
     while current.continuation_available and current.continuation_prepared and current.continuation_runtime:
         _print_line("Continuación", "title", use_color)
         print(current.continuation_reason)
         if current.continuation_command_preview:
             _print_kv("Siguiente paso", current.continuation_command_preview, use_color)
-        reply = input("Continuar? [Y/n]: ").strip().lower()
-        if reply not in {"", "y", "yes", "s", "si"}:
-            print()
-            return current_cwd, current
+        can_auto = auto_continue and orchestrator.can_auto_confirm(
+            current.continuation_prepared,
+            current.continuation_runtime,
+        )
+        if can_auto:
+            _print_line("Lab mode activo: continúo automáticamente sin confirmación.", "muted", use_color)
+        else:
+            reply = input("Continuar? [Y/n]: ").strip().lower()
+            if reply not in {"", "y", "yes", "s", "si"}:
+                print()
+                return current_cwd, current
 
         next_result = orchestrator.execute(
             current.continuation_prepared,
@@ -242,6 +250,9 @@ def _print_result(result: InteractionResult, use_color: bool, verbose: bool) -> 
     _print_line("Result", "title", use_color)
     _print_kv("Summary", result.summary, use_color)
     _print_kv("Executed", "yes" if result.executed else "no", use_color)
+    _print_kv("Task status", result.task_status.value, use_color)
+    if result.failure_type.value != "none":
+        _print_kv("Failure type", result.failure_type.value, use_color)
     if result.policy_overridden or result.blocked:
         _print_kv("Policy override", "yes" if result.policy_overridden else "no", use_color)
     _print_kv("Return code", str(result.returncode), use_color)

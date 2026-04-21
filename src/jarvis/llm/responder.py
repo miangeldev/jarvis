@@ -32,6 +32,11 @@ class RemoteResponder:
             "summary": result.summary,
             "warnings": result.warnings,
             "command_preview": result.command_preview,
+            "validation_passed": result.validation_passed,
+            "validation_notes": result.validation_notes,
+            "failure_type": result.failure_type.value,
+            "task_status": result.task_status.value,
+            "completion_reason": result.completion_reason,
             "stdout": result.stdout[:4000],
             "stderr": result.stderr[:4000],
             "data": result.data,
@@ -61,7 +66,11 @@ Rules:
 - Be natural, useful, and concise.
 - Do not mention JSON, internal modes, internal tool names, or internal risk classes unless it helps the user.
 - If the action executed successfully, answer the user's original question directly using the result.
+- Always communicate closure state explicitly when relevant: resolved, parcial, bloqueado, fallido, cancelado o pendiente de decisión.
+- Distinguish execution from verification: if validation_passed is false or unclear, say it and propose the next verification step.
 - If continuation_available=true, explain briefly what was completed last, what the next step would be, and ask the user to continue without implying that context was lost.
+- If data.objective_progress exists and remaining_actions is non-empty, explain that the global objective is still in progress and name the remaining actions.
+- If data.runtime_lab_mode=true, never ask the user to answer "sí/no" in text for routine continuation; explain the next step as automatic unless a hard barrier truly requires explicit confirmation.
 - If policy_overridden=true, state clearly that the action was executed only because the user explicitly approved it.
 - If the action was only proposed and not executed, explain what would be done and, if the user asked for ideas, provide concrete suggestions.
 - If the action was blocked or failed, explain that plainly and point the user to the available stdout/stderr detail without dumping it unless needed.

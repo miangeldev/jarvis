@@ -21,10 +21,18 @@ class AppConfig:
     timeout: float = 30.0
     verbose: bool = False
     color: bool = True
+    lab_mode: bool = False
     confirm_safe_actions: bool = False
     paranoia_mode: bool = False
     json_mode: bool = False
+    require_confirmation_for_hard_barriers_in_lab_mode: bool = True
     shell: str = "/bin/bash"
+    max_chain_steps: int = 8
+    max_failure_recovery_steps: int = 3
+    max_replans_per_task: int = 8
+    max_alternative_strategies: int = 4
+    max_phase_seconds: float = 240.0
+    max_destructive_steps_per_chain: int = 2
     history_dir: Path = field(
         default_factory=lambda: Path.home() / ".local" / "share" / "jarvis" / "history"
     )
@@ -34,4 +42,3 @@ class AppConfig:
     command_denylist: list[str] = field(
         default_factory=lambda: ["rm", "mkfs", "dd", "shutdown", "reboot"]
     )
-

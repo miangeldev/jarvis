@@ -6,10 +6,15 @@ from jarvis.core.memory import SessionMemory
 from jarvis.core.models import (
     ActionPlan,
     ExecutionMode,
+    FailureType,
+    InputClassification,
     InteractionResult,
     PreparedAction,
     RiskLevel,
     RuntimeOptions,
+    TaskResolutionStatus,
+    TaskType,
+    UncertaintyLevel,
 )
 
 if TYPE_CHECKING:
@@ -18,12 +23,17 @@ if TYPE_CHECKING:
 __all__ = [
     "ActionPlan",
     "ExecutionMode",
+    "FailureType",
+    "InputClassification",
     "InteractionResult",
     "Orchestrator",
     "PreparedAction",
     "RiskLevel",
     "RuntimeOptions",
     "SessionMemory",
+    "TaskResolutionStatus",
+    "TaskType",
+    "UncertaintyLevel",
 ]
 
 

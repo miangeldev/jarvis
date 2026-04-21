@@ -351,7 +351,7 @@ name = "{payload['project_name']}"
 version = "0.1.0"
 description = "Proyecto Python inicializado por Jarvis"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 
 [tool.setuptools]
 package-dir = {{ "" = "src" }}

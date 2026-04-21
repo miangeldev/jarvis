@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-from jarvis.core.models import InteractionResult
+from jarvis.core.models import InputClassification, InteractionResult, TaskResolutionStatus
 
 
 PROJECT_MARKERS = (
@@ -28,6 +29,30 @@ PROJECT_NAME_RE = re.compile(
     r"(?:se\s+llama|llamad[oa])\s+`?([A-Za-z0-9._-]+)`?",
     re.IGNORECASE,
 )
+CONTINUE_RE = re.compile(
+    r"\b(sigue|contin[uú]a|hazlo|continua|seguir|procede|dale|avanza)\b",
+    re.IGNORECASE,
+)
+CORRECTION_RE = re.compile(
+    r"\b(no\s+eso|mejor|corrige|ajusta|cambia|replantea|reformula)\b",
+    re.IGNORECASE,
+)
+CONFIRMATION_RE = re.compile(r"\b(confirma|confirmar|\/confirm|ejecuta|adelante)\b", re.IGNORECASE)
+CANCEL_RE = re.compile(r"\b(cancela|cancelar|\/cancel|det[eé]n|detener|stop)\b", re.IGNORECASE)
+PASSWORD_RE = re.compile(r"\b(contrase[nñ]a|password|token|api[_\s-]?key|credencial)\b", re.IGNORECASE)
+NEW_TASK_RE = re.compile(r"\b(nueva tarea|nuevo tema|otra cosa|cambiemos|desde cero)\b", re.IGNORECASE)
+SEARCH_ACTION_RE = re.compile(r"\b(busc\w*|encuentr\w*|internet|web|investig\w*|google\w*)\b", re.IGNORECASE)
+INSTALL_ACTION_RE = re.compile(r"\b(instal\w*|setup|configur\w*)\b", re.IGNORECASE)
+RUN_ACTION_RE = re.compile(r"\b(ejecut\w*|prueb\w*|corr\w*|arranc\w*|inici\w*|lanz\w*)\b", re.IGNORECASE)
+INSPECT_ACTION_RE = re.compile(r"\b(revisa|inspecciona|analiza|lee|verifica|checa)\b", re.IGNORECASE)
+MANUAL_INSTALL_RE = re.compile(
+    r"\b(?:ya\s+)?(?:instal[eé]|instale|instalado|tengo\s+instalado)\s+([a-zA-Z0-9._+-]+)\b",
+    re.IGNORECASE,
+)
+MANUAL_HAVE_RE = re.compile(
+    r"\b(?:ya\s+)?tengo\s+([a-zA-Z0-9._+-]+)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -36,6 +61,9 @@ class SessionMemory:
     active_project_name: str | None = None
     project_aliases: dict[str, str] = field(default_factory=dict)
     project_contexts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    session_facts: dict[str, Any] = field(default_factory=dict)
+    active_task_frame: dict[str, Any] = field(default_factory=dict)
+    episodic_memory: list[dict[str, Any]] = field(default_factory=list)
     recent_turns: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
@@ -45,6 +73,9 @@ class SessionMemory:
 
         aliases = payload.get("project_aliases")
         contexts = payload.get("project_contexts")
+        session_facts = payload.get("session_facts")
+        active_task_frame = payload.get("active_task_frame")
+        episodic_memory = payload.get("episodic_memory")
         turns = payload.get("recent_turns")
         return cls(
             active_path=_clean_optional_str(payload.get("active_path")),
@@ -63,6 +94,13 @@ class SessionMemory:
             }
             if isinstance(contexts, dict)
             else {},
+            session_facts=_compact_data(session_facts) if isinstance(session_facts, dict) else {},
+            active_task_frame=_sanitize_task_frame(active_task_frame) if isinstance(active_task_frame, dict) else {},
+            episodic_memory=[
+                _sanitize_episode(item) for item in episodic_memory if isinstance(item, dict)
+            ][-24:]
+            if isinstance(episodic_memory, list)
+            else [],
             recent_turns=[turn for turn in turns if isinstance(turn, dict)][-6:] if isinstance(turns, list) else [],
         )
 
@@ -86,22 +124,42 @@ class SessionMemory:
                 for path, context in project_context_items
             },
             "active_project_context": active_project_context,
+            "session_facts": _compact_data(self.session_facts),
+            "active_task_frame": _sanitize_task_frame(self.active_task_frame),
+            "episodic_memory": [_sanitize_episode(item) for item in self.episodic_memory[-24:]],
             "recent_turns": list(self.recent_turns[-6:]),
         }
 
     def context_for_request(self, user_message: str, cwd: Path) -> dict[str, Any]:
         snapshot = SessionMemory.from_context_dict(self.to_context_dict())
+        input_classification = snapshot._classify_input(user_message)
+        if input_classification == InputClassification.NEW_TASK:
+            snapshot.active_task_frame = snapshot._bootstrap_task_frame(user_message, input_classification)
+        elif input_classification == InputClassification.INTERRUPT:
+            snapshot.active_task_frame = {}
+        else:
+            snapshot._refresh_task_frame_from_user_message(user_message, input_classification)
         snapshot._remember_text(user_message, cwd)
-        return snapshot.to_context_dict()
+        context = snapshot.to_context_dict()
+        context["input_signal"] = {
+            "classification": input_classification.value,
+            "raw_message": user_message[:1200],
+        }
+        return context
 
     def remember_turn(self, user_message: str, result: InteractionResult, cwd: Path) -> None:
+        previous_path = self.active_path
         self._remember_text(user_message, cwd)
         path = self._best_path_candidate(user_message, result, cwd)
         if path is not None:
             project_names = _extract_project_names(user_message)
             self._set_active_path(path, project_names)
+        if previous_path and self.active_path and previous_path != self.active_path:
+            self.active_task_frame = {}
         if self.active_path:
             self._remember_project_context(Path(self.active_path), user_message, result)
+        self._remember_task_frame(user_message, result)
+        self._remember_episode(user_message, result)
 
         self.recent_turns.append(
             {
@@ -115,6 +173,8 @@ class SessionMemory:
                 "blocked": result.blocked,
                 "active_path": self.active_path,
                 "active_project_name": self.active_project_name,
+                "task_status": result.task_status.value,
+                "failure_type": result.failure_type.value,
             }
         )
         self.recent_turns[:] = self.recent_turns[-6:]
@@ -216,8 +276,11 @@ class SessionMemory:
 
     def _set_active_path(self, path: Path, project_names: Iterable[str]) -> None:
         anchor = _project_anchor(path)
+        previous = self.active_path
         self.active_path = str(anchor)
         self.active_project_name = anchor.name or self.active_project_name
+        if previous and previous != self.active_path:
+            self.active_task_frame = {}
         if anchor.name:
             self.project_aliases[_normalize_name(anchor.name)] = str(anchor)
         for project_name in project_names:
@@ -266,6 +329,198 @@ class SessionMemory:
             self.project_contexts.pop(key)
         self.project_contexts[key] = _sanitize_project_context(context)
 
+    def _classify_input(self, text: str) -> InputClassification:
+        stripped = text.strip()
+        if not stripped:
+            return InputClassification.UNKNOWN
+        if CANCEL_RE.search(stripped):
+            return InputClassification.INTERRUPT
+        if CONFIRMATION_RE.search(stripped):
+            return InputClassification.CONFIRMATION_REPLY
+        if PASSWORD_RE.search(stripped):
+            return InputClassification.CREDENTIAL_PROVIDED
+        if CORRECTION_RE.search(stripped):
+            return InputClassification.CORRECT_PLAN
+        if CONTINUE_RE.search(stripped):
+            return InputClassification.CONTINUE_TASK
+        if NEW_TASK_RE.search(stripped):
+            return InputClassification.NEW_TASK
+        if self.active_task_frame:
+            return InputClassification.CONTINUE_TASK
+        return InputClassification.NEW_TASK
+
+    def _bootstrap_task_frame(
+        self,
+        user_message: str,
+        input_classification: InputClassification,
+    ) -> dict[str, Any]:
+        required_actions = _extract_required_actions(user_message)
+        facts = _extract_manual_facts_from_user_message(user_message)
+        if isinstance(self.session_facts, dict):
+            for key, value in self.session_facts.items():
+                facts[str(key)] = value
+        frame = {
+            "task_id": datetime.now(UTC).strftime("task-%Y%m%d%H%M%S"),
+            "state": TaskResolutionStatus.IN_PROGRESS.value,
+            "status": TaskResolutionStatus.IN_PROGRESS.value,
+            "input_classification": input_classification.value,
+            "task_type": "orchestration" if len(required_actions) > 1 else "execution",
+            "goal": user_message[:1200],
+            "objective": user_message[:1200],
+            "required_actions": required_actions,
+            "completed_actions": [],
+            "open_subtasks": [],
+            "completed_steps": [],
+            "blockers": [],
+            "facts": facts,
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+        return _sanitize_task_frame(frame)
+
+    def _refresh_task_frame_from_user_message(
+        self,
+        user_message: str,
+        input_classification: InputClassification,
+    ) -> None:
+        if not self.active_task_frame:
+            return
+        frame = _sanitize_task_frame(self.active_task_frame)
+        frame["input_classification"] = input_classification.value
+        if input_classification == InputClassification.CORRECT_PLAN:
+            frame["goal"] = user_message[:1200]
+            frame["objective"] = user_message[:1200]
+            required_actions = _extract_required_actions(user_message)
+            if required_actions:
+                frame["required_actions"] = required_actions
+                frame["completed_actions"] = []
+        manual_facts = _extract_manual_facts_from_user_message(user_message)
+        facts = frame.get("facts", {})
+        if not isinstance(facts, dict):
+            facts = {}
+        for key, value in manual_facts.items():
+            facts[key] = value
+        if facts:
+            frame["facts"] = facts
+            if isinstance(self.session_facts, dict):
+                for key, value in facts.items():
+                    self.session_facts[str(key)] = value
+        frame["last_user_message"] = user_message[:600]
+        frame["updated_at"] = datetime.now(UTC).isoformat()
+        self.active_task_frame = _sanitize_task_frame(frame)
+
+    def _remember_task_frame(self, user_message: str, result: InteractionResult) -> None:
+        existing = _sanitize_task_frame(self.active_task_frame)
+        task_id = str(existing.get("task_id") or datetime.now(UTC).strftime("task-%Y%m%d%H%M%S"))
+        previous_objective = str(existing.get("objective") or existing.get("goal") or "").strip()
+        previous_last_tool = str(existing.get("last_tool") or "").strip()
+        previous_last_summary = str(existing.get("last_summary") or "").strip()
+        required_actions = [str(item) for item in existing.get("required_actions", []) if str(item).strip()]
+        if not required_actions:
+            required_actions = _extract_required_actions(previous_objective or user_message)
+        completed_actions = [str(item) for item in existing.get("completed_actions", []) if str(item).strip()]
+        inferred_completed_actions = _infer_completed_actions_from_result(result)
+        for action in inferred_completed_actions:
+            if action not in completed_actions:
+                completed_actions.append(action)
+        open_subtasks = [str(item) for item in existing.get("open_subtasks", []) if str(item).strip()]
+        completed_steps = [str(item) for item in existing.get("completed_steps", []) if str(item).strip()]
+        blockers = [str(item) for item in existing.get("blockers", []) if str(item).strip()]
+        remaining_required_actions = [item for item in required_actions if item not in completed_actions]
+        if result.plan.task_complete and not remaining_required_actions:
+            open_subtasks = []
+        else:
+            for step in result.plan.proposed_steps[:3]:
+                if step not in completed_steps and step not in open_subtasks:
+                    open_subtasks.append(step)
+        completed_steps.append(result.summary[:220] if result.summary else result.plan.intent)
+        if result.blocked:
+            blockers.append("blocked_by_policy")
+        elif result.returncode != 0:
+            blockers.append(result.failure_type.value)
+        merged_facts: dict[str, Any] = {}
+        if isinstance(self.session_facts, dict):
+            merged_facts.update(_compact_data(self.session_facts))
+        if isinstance(existing.get("facts"), dict):
+            merged_facts.update(_compact_data(existing["facts"]))
+        if result.data:
+            merged_facts.update(_compact_data(result.data))
+        for key, value in _extract_manual_facts_from_user_message(user_message).items():
+            merged_facts[key] = value
+        if isinstance(self.session_facts, dict):
+            for key, value in merged_facts.items():
+                self.session_facts[str(key)] = value
+        objective = previous_objective or result.plan.operational_goal or result.plan.explanation
+        stagnation_counter = int(existing.get("stagnation_counter", 0))
+        if (
+            previous_last_tool
+            and previous_last_tool == result.plan.selected_tool
+            and previous_last_summary
+            and previous_last_summary == result.summary[:600]
+            and result.task_status in {
+                TaskResolutionStatus.IN_PROGRESS,
+                TaskResolutionStatus.PENDING_DECISION,
+                TaskResolutionStatus.PARTIALLY_RESOLVED,
+            }
+        ):
+            stagnation_counter += 1
+        else:
+            stagnation_counter = 0
+        frame = {
+            "task_id": task_id,
+            "state": result.task_status.value,
+            "status": result.task_status.value,
+            "input_classification": result.plan.input_classification.value,
+            "task_type": result.plan.task_type.value,
+            "goal": objective,
+            "objective": objective,
+            "success_criteria": list(result.plan.success_criteria),
+            "failure_criteria": list(result.plan.failure_criteria),
+            "explicit_constraints": list(result.plan.explicit_constraints),
+            "inferred_constraints": list(result.plan.inferred_constraints),
+            "facts": merged_facts,
+            "required_actions": required_actions,
+            "completed_actions": completed_actions,
+            "remaining_actions": remaining_required_actions,
+            "assumptions": [item for item in result.plan.inferred_constraints if item not in result.plan.explicit_constraints],
+            "open_subtasks": open_subtasks[-10:],
+            "completed_steps": completed_steps[-12:],
+            "blockers": blockers[-6:],
+            "last_intent": result.plan.intent,
+            "last_tool": result.plan.selected_tool,
+            "last_summary": result.summary[:600],
+            "last_user_message": user_message[:600],
+            "risk_level": result.effective_risk.value,
+            "uncertainty_level": result.plan.uncertainty_level.value,
+            "validation_passed": result.validation_passed,
+            "validation_notes": list(result.validation_notes[-6:]),
+            "failure_type": result.failure_type.value,
+            "stagnation_counter": stagnation_counter,
+            "recovery_attempts": int(existing.get("recovery_attempts", 0))
+            + (1 if result.returncode != 0 and result.executed else 0),
+            "replans": int(existing.get("replans", 0))
+            + (1 if result.trace and len(result.trace) > 1 else 0),
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+        self.active_task_frame = _sanitize_task_frame(frame)
+
+    def _remember_episode(self, user_message: str, result: InteractionResult) -> None:
+        if not result.executed and not result.summary:
+            return
+        episode = {
+            "intent": result.plan.intent,
+            "task_type": result.plan.task_type.value,
+            "active_path": self.active_path,
+            "tool": result.plan.selected_tool,
+            "command_preview": result.command_preview,
+            "summary": result.summary[:500],
+            "status": result.task_status.value,
+            "failure_type": result.failure_type.value,
+            "user_message": user_message[:320],
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+        self.episodic_memory.append(_sanitize_episode(episode))
+        self.episodic_memory[:] = self.episodic_memory[-24:]
+
 
 def _iter_string_values(value: Any) -> Iterable[str]:
     if isinstance(value, str):
@@ -280,6 +535,185 @@ def _iter_string_values(value: Any) -> Iterable[str]:
     if isinstance(value, (list, tuple, set)):
         for nested in value:
             yield from _iter_string_values(nested)
+        return
+
+
+def _sanitize_task_frame(frame: dict[str, Any]) -> dict[str, Any]:
+    sanitized: dict[str, Any] = {}
+    for key in (
+        "task_id",
+        "state",
+        "status",
+        "input_classification",
+        "task_type",
+        "goal",
+        "objective",
+        "last_intent",
+        "last_tool",
+        "last_summary",
+        "last_user_message",
+        "risk_level",
+        "uncertainty_level",
+        "failure_type",
+        "updated_at",
+    ):
+        if key in frame and frame[key] is not None and str(frame[key]).strip():
+            sanitized[key] = _compact_data(frame[key])
+    for key in (
+        "success_criteria",
+        "failure_criteria",
+        "explicit_constraints",
+        "inferred_constraints",
+        "assumptions",
+        "required_actions",
+        "completed_actions",
+        "remaining_actions",
+        "open_subtasks",
+        "completed_steps",
+        "blockers",
+        "validation_notes",
+    ):
+        if key in frame and isinstance(frame[key], list):
+            sanitized[key] = [str(item)[:500] for item in frame[key] if str(item).strip()][:16]
+    if "facts" in frame and isinstance(frame["facts"], dict):
+        sanitized["facts"] = _compact_data(frame["facts"])
+    if "validation_passed" in frame:
+        sanitized["validation_passed"] = bool(frame["validation_passed"]) if frame["validation_passed"] is not None else None
+    for key in ("recovery_attempts", "replans", "stagnation_counter"):
+        if key in frame:
+            try:
+                sanitized[key] = max(0, int(frame[key]))
+            except (TypeError, ValueError):
+                continue
+    return sanitized
+
+
+def _sanitize_episode(episode: dict[str, Any]) -> dict[str, Any]:
+    sanitized: dict[str, Any] = {}
+    for key in (
+        "intent",
+        "task_type",
+        "active_path",
+        "tool",
+        "command_preview",
+        "summary",
+        "status",
+        "failure_type",
+        "user_message",
+        "created_at",
+    ):
+        value = episode.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            text = value.strip()
+            if text:
+                sanitized[key] = text[:500]
+            continue
+        sanitized[key] = _compact_data(value)
+    return sanitized
+
+
+def _extract_required_actions(text: str) -> list[str]:
+    lowered = text.casefold()
+    actions: list[str] = []
+    if SEARCH_ACTION_RE.search(lowered):
+        actions.append("search")
+    if INSPECT_ACTION_RE.search(lowered):
+        actions.append("inspect")
+    if INSTALL_ACTION_RE.search(lowered):
+        actions.append("install")
+    if RUN_ACTION_RE.search(lowered):
+        actions.append("run")
+    return actions
+
+
+def _extract_manual_facts_from_user_message(text: str) -> dict[str, Any]:
+    facts: dict[str, Any] = {}
+    for match in MANUAL_INSTALL_RE.finditer(text):
+        package = _normalize_name(match.group(1))
+        if package:
+            facts[f"package_installed:{package}"] = True
+    for match in MANUAL_HAVE_RE.finditer(text):
+        package = _normalize_name(match.group(1))
+        if package:
+            facts[f"user_has:{package}"] = True
+    return facts
+
+
+def _infer_completed_actions_from_result(result: InteractionResult) -> list[str]:
+    actions: list[str] = []
+    if result.returncode != 0:
+        return actions
+
+    text = (
+        f"{result.plan.intent}\n"
+        f"{result.plan.explanation}\n"
+        f"{result.plan.operational_goal}\n"
+        f"{result.summary}"
+    ).casefold()
+
+    web_tools = {"tool_web_search", "tool_web_open", "tool_web_follow_links"}
+    if result.plan.selected_tool in web_tools:
+        actions.append("search")
+    if result.plan.selected_tool in {"tool_project_inspect", "tool_system_info", "tool_graphical_session_info"}:
+        actions.append("inspect")
+    if result.plan.selected_tool in {"tool_markdown_write", "tool_readme_create"}:
+        actions.append("transform")
+    if result.plan.selected_tool == "tool_package_install":
+        actions.append("install")
+    if result.plan.selected_tool == "tool_run_shell_command":
+        argv = result.plan.tool_args.get("argv")
+        if isinstance(argv, list) and argv:
+            command = str(argv[0]).casefold()
+            inspection_commands = {
+                "find",
+                "rg",
+                "grep",
+                "ls",
+                "tree",
+                "cat",
+                "sed",
+                "awk",
+                "head",
+                "tail",
+                "pwd",
+                "which",
+                "whereis",
+                "locate",
+                "file",
+                "readlink",
+                "realpath",
+                "cmake",
+                "make",
+                "ninja",
+            }
+            install_commands = {"apt-get", "apt", "pacman", "dnf", "yum", "zypper", "pip", "pip3", "uv"}
+            if command in install_commands and any(
+                str(arg).casefold() in {"install", "-i", "--install"}
+                or str(arg).startswith("-S")
+                for arg in argv[1:]
+            ):
+                actions.append("install")
+            elif command in inspection_commands:
+                actions.append("search")
+            elif command.startswith("./") or command.startswith("/"):
+                actions.append("run")
+            elif command in {"dosbox"} or "run" in result.plan.intent.casefold():
+                actions.append("run")
+    if any(token in text for token in {"busc", "search", "investig", "internet", "web"}):
+        actions.append("search")
+    if any(token in text for token in {"instal", "install", "dependenc"}):
+        actions.append("install")
+    if any(token in text for token in {"ejecut", "run", "launch", "arranc", "inicia", "probar"}):
+        actions.append("run")
+
+    # Deduplicate preserving order.
+    ordered: list[str] = []
+    for action in actions:
+        if action not in ordered:
+            ordered.append(action)
+    return ordered
 
 
 def _extract_paths_from_text(text: str, cwd: Path, bases: list[Path]) -> list[Path]:

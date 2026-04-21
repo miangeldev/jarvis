@@ -7,10 +7,18 @@ model = "gpt-5.4-nano"
 timeout = 30.0
 verbose = false
 color = true
+lab_mode = false
 confirm_safe_actions = false
 paranoia_mode = false
 json_mode = false
+require_confirmation_for_hard_barriers_in_lab_mode = true
 shell = "/bin/bash"
+max_chain_steps = 8
+max_failure_recovery_steps = 3
+max_replans_per_task = 8
+max_alternative_strategies = 4
+max_phase_seconds = 240.0
+max_destructive_steps_per_chain = 2
 history_dir = "~/.local/share/jarvis/history"
 
 # Las escrituras fuera de estas rutas escalan el riesgo y fuerzan confirmacion.
@@ -50,4 +58,3 @@ command_denylist = [
   "shutdown",
   "reboot",
 ]
-

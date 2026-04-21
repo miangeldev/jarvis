@@ -11,9 +11,13 @@ La interfaz principal está hecha con Textual: chat, feedback de ejecución en t
 ## Características
 
 - Planificación estructurada por pasos (`intent`, `risk_level`, `mode`, `selected_tool`, `tool_args`).
+- Marco de tarea con estado: clasificación de entrada, objetivo operativo, criterios de éxito/fallo y siguiente paso mínimo útil.
 - Encadenado de pasos seguros para tareas que requieren más de una acción.
 - Memoria de sesión para conservar contexto entre mensajes y proyectos activos.
+- Memoria episódica compacta para reutilizar estrategias útiles sin contaminar el contexto activo.
 - Confirmación explícita para acciones sensibles y opción de override cuando aplica.
+- Evaluación dual por riesgo e incertidumbre para decidir cuándo ejecutar, inspeccionar o pedir decisión.
+- Recuperación disciplinada con presupuesto (retries, replans, estrategias alternativas, tiempo de fase).
 - Panel técnico oculto por defecto para no saturar el chat.
 - Soporte para investigación web con búsqueda, apertura de páginas y seguimiento de enlaces.
 - Modo TUI y modo plano (`--plain`).
@@ -170,10 +174,16 @@ src/jarvis/
 Flujo resumido:
 
 1. Jarvis interpreta la petición y genera plan estructurado.
-2. Evalúa riesgo con política local.
-3. Pide confirmación cuando corresponde.
-4. Ejecuta herramientas y captura salida técnica.
-5. Responde en lenguaje natural y conserva contexto para el siguiente turno.
+2. Clasifica si es nueva tarea, continuación, corrección, confirmación o interrupción.
+3. Actualiza el marco de tarea (meta, hechos, supuestos, bloqueos, estado).
+4. Evalúa riesgo + incertidumbre y decide el siguiente paso mínimo útil.
+5. Verifica precondiciones antes de ejecutar.
+6. Ejecuta con trazabilidad, valida resultado y clasifica tipo de fallo si aplica.
+7. Replanifica con presupuesto finito o cierra con estado explícito (`resolved`, `partially_resolved`, `blocked`, `failed`, `canceled`, `pending_decision`).
+
+Documento de cumplimiento operativo:
+
+- [`docs/meta_compliance.md`](docs/meta_compliance.md)
 
 ## Seguridad
 

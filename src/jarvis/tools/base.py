@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shlex
 import subprocess
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -88,6 +89,34 @@ def format_command(argv: list[str]) -> str:
     return shlex.join(argv)
 
 
+_RUNNING_COMMANDS_LOCK = threading.Lock()
+_RUNNING_COMMANDS: set[subprocess.Popen[str]] = set()
+
+
+def _track_command(process: subprocess.Popen[str]) -> None:
+    with _RUNNING_COMMANDS_LOCK:
+        _RUNNING_COMMANDS.add(process)
+
+
+def _untrack_command(process: subprocess.Popen[str]) -> None:
+    with _RUNNING_COMMANDS_LOCK:
+        _RUNNING_COMMANDS.discard(process)
+
+
+def terminate_all_running_commands() -> int:
+    with _RUNNING_COMMANDS_LOCK:
+        running = [process for process in _RUNNING_COMMANDS if process.poll() is None]
+
+    for process in running:
+        process.terminate()
+    for process in running:
+        try:
+            process.wait(timeout=0.4)
+        except subprocess.TimeoutExpired:
+            process.kill()
+    return len(running)
+
+
 def run_command(
     argv: list[str],
     *,
@@ -109,14 +138,28 @@ def run_command(
             if not has_non_interactive and not has_password_mode:
                 effective_argv = ["sudo", "-n", *effective_argv[1:]]
 
-    return subprocess.run(
+    process = subprocess.Popen(
         effective_argv,
         cwd=cwd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.PIPE if command_input is not None else None,
         text=True,
-        input=command_input,
-        timeout=timeout,
-        check=False,
+    )
+    _track_command(process)
+    try:
+        stdout, stderr = process.communicate(input=command_input, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        process.kill()
+        stdout, stderr = process.communicate()
+        raise subprocess.TimeoutExpired(effective_argv, timeout, output=stdout, stderr=stderr) from exc
+    finally:
+        _untrack_command(process)
+    return subprocess.CompletedProcess(
+        effective_argv,
+        process.returncode if process.returncode is not None else 1,
+        stdout,
+        stderr,
     )
 
 

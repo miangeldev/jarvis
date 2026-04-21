@@ -341,6 +341,40 @@ def test_blocked_policy_action_is_canceled_when_user_rejects_override(tmp_path) 
     assert result.returncode == 0
 
 
+def test_lab_mode_executes_blocked_action_without_prompt(tmp_path) -> None:
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path], lab_mode=True)
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    policy = SecurityPolicy(config, registry)
+    planner = StaticPlanner(
+        make_plan(
+            intent="blocked-shell",
+            risk_level="critical",
+            mode="dangerous_exec",
+            needs_confirmation=True,
+            selected_tool="tool_run_shell_command",
+            tool_args={"argv": ["sh", "-c", "printf lab-mode-ok"]},
+        )
+    )
+    confirmations: list[tuple[bool, str | None]] = []
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda _plan, decision, preview: confirmations.append((decision.blocked, preview)) or False,
+    )
+
+    result = orchestrator.handle("ejecuta en lab mode", RuntimeOptions(cwd=tmp_path))
+
+    assert confirmations == []
+    assert result.executed is True
+    assert result.confirmed is True
+    assert result.policy_overridden is True
+    assert result.returncode == 0
+    assert "lab-mode-ok" in result.stdout
+
+
 def test_orchestrator_retries_automatically_after_failed_step(tmp_path) -> None:
     class FakeFailTool(BaseTool):
         spec = ToolSpec(
@@ -472,3 +506,434 @@ def test_orchestrator_limits_failure_recovery_attempts(tmp_path) -> None:
     assert len(result.trace) == MAX_FAILURE_RECOVERY_STEPS + 1
     assert result.returncode == 1
     assert planner.calls == MAX_FAILURE_RECOVERY_STEPS + 1
+
+
+def test_lab_mode_keeps_hard_barrier_confirmation_for_sudo(tmp_path) -> None:
+    config = AppConfig(
+        history_dir=tmp_path / "history",
+        allowed_directories=[tmp_path],
+        lab_mode=True,
+        require_confirmation_for_hard_barriers_in_lab_mode=True,
+    )
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    policy = SecurityPolicy(config, registry)
+    planner = StaticPlanner(
+        make_plan(
+            intent="sudo-update",
+            risk_level="critical",
+            mode="dangerous_exec",
+            needs_confirmation=True,
+            selected_tool="tool_run_shell_command",
+            tool_args={"argv": ["sudo", "apt-get", "update"]},
+        )
+    )
+    confirmations: list[bool] = []
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: confirmations.append(True) or False,
+    )
+
+    result = orchestrator.handle("actualiza paquetes con sudo", RuntimeOptions(cwd=tmp_path))
+
+    assert confirmations == [True]
+    assert result.executed is False
+    assert result.task_status.value in {"canceled", "pending_decision"}
+
+
+def test_orchestrator_sets_resolved_task_status_on_success(tmp_path) -> None:
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    policy = SecurityPolicy(config, registry)
+    planner = StaticPlanner(
+        make_plan(
+            intent="system-info",
+            mode="info",
+            selected_tool="tool_system_info",
+            task_complete=True,
+        )
+    )
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+
+    result = orchestrator.handle("dime el sistema", RuntimeOptions(cwd=tmp_path))
+
+    assert result.returncode == 0
+    assert result.task_status.value == "resolved"
+
+
+def test_orchestrator_respects_stop_signal(tmp_path) -> None:
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    policy = SecurityPolicy(config, registry)
+    orchestrator = Orchestrator(
+        planner=StaticPlanner(make_plan(selected_tool="tool_system_info", mode="info")),
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+    prepared = orchestrator.prepare("dime el sistema", RuntimeOptions(cwd=tmp_path))
+
+    result = orchestrator.execute(
+        prepared,
+        RuntimeOptions(cwd=tmp_path),
+        confirmed=True,
+        should_stop=lambda: True,
+    )
+
+    assert result.task_status.value == "canceled"
+    assert result.completion_reason == "stopped_by_user"
+
+
+def test_lab_mode_skips_destructive_pause_for_non_barrier_steps(tmp_path) -> None:
+    class FakeRiskyTool(BaseTool):
+        spec = ToolSpec(
+            name="tool_fake_risky",
+            description="simulates a risky but allowed step",
+            risk_level=RiskLevel.HIGH,
+        )
+
+        def preview(self, args: dict[str, object], runtime: ToolRuntime) -> str:
+            return "fake-risky"
+
+        def run(self, args: dict[str, object], runtime: ToolRuntime) -> ToolResult:
+            return ToolResult(success=True, summary="ok", returncode=0)
+
+    class SequentialPlanner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def plan(self, user_message: str, runtime: RuntimeOptions) -> ActionPlan:
+            self.calls += 1
+            if self.calls == 1:
+                return make_plan(
+                    intent="risky-step-1",
+                    risk_level="high",
+                    mode="dangerous_exec",
+                    selected_tool="tool_fake_risky",
+                    needs_confirmation=True,
+                    task_complete=False,
+                )
+            return make_plan(
+                intent="risky-step-2",
+                risk_level="high",
+                mode="dangerous_exec",
+                selected_tool="tool_fake_risky",
+                needs_confirmation=True,
+                task_complete=True,
+            )
+
+    config = AppConfig(
+        history_dir=tmp_path / "history",
+        allowed_directories=[tmp_path],
+        lab_mode=True,
+        max_destructive_steps_per_chain=1,
+    )
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    registry.register(FakeRiskyTool())
+    policy = SecurityPolicy(config, registry)
+    orchestrator = Orchestrator(
+        planner=SequentialPlanner(),
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+
+    result = orchestrator.handle("haz dos pasos riesgosos", RuntimeOptions(cwd=tmp_path))
+
+    assert result.returncode == 0
+    assert len(result.trace) == 2
+    assert result.continuation_available is False
+
+
+def test_orchestrator_does_not_close_task_when_required_actions_are_pending(tmp_path) -> None:
+    class FakeInstallTool(BaseTool):
+        spec = ToolSpec(
+            name="tool_fake_install",
+            description="simulates dependency installation",
+            risk_level=RiskLevel.LOW,
+        )
+
+        def preview(self, args: dict[str, object], runtime: ToolRuntime) -> str:
+            return "fake-install"
+
+        def run(self, args: dict[str, object], runtime: ToolRuntime) -> ToolResult:
+            return ToolResult(success=True, summary="dependency installed", returncode=0)
+
+    class FakeRunTool(BaseTool):
+        spec = ToolSpec(
+            name="tool_fake_run",
+            description="simulates running the requested artifact",
+            risk_level=RiskLevel.LOW,
+        )
+
+        def preview(self, args: dict[str, object], runtime: ToolRuntime) -> str:
+            return "fake-run"
+
+        def run(self, args: dict[str, object], runtime: ToolRuntime) -> ToolResult:
+            return ToolResult(success=True, summary="game executed", returncode=0)
+
+    class SequentialPlanner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def plan(self, user_message: str, runtime: RuntimeOptions) -> ActionPlan:
+            self.calls += 1
+            if self.calls == 1:
+                return make_plan(
+                    intent="install-dependency",
+                    selected_tool="tool_fake_install",
+                    mode="safe_exec",
+                    task_complete=True,
+                    operational_goal="Instalar dependencia",
+                )
+            return make_plan(
+                intent="run-artifact",
+                selected_tool="tool_fake_run",
+                mode="safe_exec",
+                task_complete=True,
+                operational_goal="Ejecutar juego",
+            )
+
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    registry.register(FakeInstallTool())
+    registry.register(FakeRunTool())
+    policy = SecurityPolicy(config, registry)
+    planner = SequentialPlanner()
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+
+    result = orchestrator.handle(
+        "busca, instala y ejecuta",
+        RuntimeOptions(
+            cwd=tmp_path,
+            conversation_context={
+                "active_task_frame": {
+                    "objective": "Buscar juego open source, instalarlo y ejecutarlo",
+                    "required_actions": ["search", "install", "run"],
+                    "completed_actions": ["search"],
+                    "status": "in_progress",
+                }
+            },
+        ),
+    )
+
+    assert planner.calls == 2
+    assert len(result.trace) == 3
+    assert result.trace[0]["tool"] == "tool_system_info"
+    assert result.trace[1]["tool"] == "tool_fake_install"
+    assert result.trace[2]["tool"] == "tool_fake_run"
+    assert result.task_status.value == "resolved"
+
+
+def test_orchestrator_emits_stagnation_hint_for_replanning(tmp_path) -> None:
+    class FakeLoopTool(BaseTool):
+        spec = ToolSpec(
+            name="tool_fake_loop",
+            description="repeats same successful step",
+            risk_level=RiskLevel.LOW,
+        )
+
+        def preview(self, args: dict[str, object], runtime: ToolRuntime) -> str:
+            return "loop-preview"
+
+        def run(self, args: dict[str, object], runtime: ToolRuntime) -> ToolResult:
+            return ToolResult(success=True, summary="same-output", returncode=0)
+
+    class StagnationAwarePlanner:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.seen_stagnation_hint = False
+
+        def plan(self, user_message: str, runtime: RuntimeOptions) -> ActionPlan:
+            self.calls += 1
+            if self.calls >= 4:
+                self.seen_stagnation_hint = any(
+                    isinstance(item, dict) and item.get("hint") == "stagnation_detected"
+                    for item in runtime.follow_up_context
+                )
+                return make_plan(
+                    intent="close-after-stagnation",
+                    selected_tool="tool_explain_only",
+                    mode="suggest_only",
+                    task_complete=True,
+                )
+            return make_plan(
+                intent="looping-step",
+                selected_tool="tool_fake_loop",
+                mode="safe_exec",
+                task_complete=False,
+            )
+
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    registry.register(FakeLoopTool())
+    policy = SecurityPolicy(config, registry)
+    planner = StagnationAwarePlanner()
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+
+    result = orchestrator.handle("avanza hasta resolver", RuntimeOptions(cwd=tmp_path))
+
+    assert planner.calls >= 4
+    assert planner.seen_stagnation_hint is True
+    assert result.task_status.value in {"resolved", "in_progress"}
+
+
+def test_orchestrator_promotes_image_follow_up_from_recent_news_url(tmp_path) -> None:
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    policy = SecurityPolicy(config, registry)
+    planner = StaticPlanner(
+        make_plan(
+            intent="generic-answer",
+            mode="suggest_only",
+            selected_tool="tool_explain_only",
+            tool_args={"message": "dime la URL exacta"},
+            task_complete=True,
+        )
+    )
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+
+    prepared = orchestrator.prepare(
+        "la imagen de la noticia",
+        RuntimeOptions(
+            cwd=tmp_path,
+            follow_up_context=[
+                {
+                    "assistant_response": (
+                        "Noticia destacada en BBC: https://www.bbc.com/mundo/articles/cjexample1234"
+                    ),
+                    "summary": "respuesta previa",
+                }
+            ],
+        ),
+    )
+
+    assert prepared.plan.selected_tool == "tool_web_open"
+    assert prepared.plan.tool_args["url"] == "https://www.bbc.com/mundo/articles/cjexample1234"
+
+
+def test_orchestrator_runs_system_preflight_before_sensitive_execution(tmp_path) -> None:
+    class SensitivePlanner:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.seen_distribution_after_preflight = False
+
+        def plan(self, user_message: str, runtime: RuntimeOptions) -> ActionPlan:
+            self.calls += 1
+            if self.calls >= 2:
+                facts = runtime.conversation_context.get("active_task_frame", {}).get("facts", {})
+                self.seen_distribution_after_preflight = isinstance(facts, dict) and bool(facts.get("distribution"))
+            return make_plan(
+                intent="build-and-run",
+                mode="safe_exec",
+                selected_tool="tool_run_shell_command",
+                tool_args={"argv": ["python3", "--version"]},
+                task_complete=True,
+            )
+
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    policy = SecurityPolicy(config, registry)
+    planner = SensitivePlanner()
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+
+    result = orchestrator.handle("compila y ejecuta el juego", RuntimeOptions(cwd=tmp_path))
+
+    assert planner.calls >= 2
+    assert planner.seen_distribution_after_preflight is True
+    assert len(result.trace) >= 2
+    assert result.trace[0]["tool"] == "tool_system_info"
+    assert result.trace[1]["tool"] == "tool_run_shell_command"
+
+
+def test_orchestrator_skips_system_preflight_when_system_facts_already_known(tmp_path) -> None:
+    class FakeSensitiveTool(BaseTool):
+        spec = ToolSpec(
+            name="tool_fake_sensitive_known",
+            description="sensitive step that should run without extra preflight",
+            risk_level=RiskLevel.HIGH,
+        )
+
+        def preview(self, args: dict[str, object], runtime: ToolRuntime) -> str:
+            return "fake-sensitive-known"
+
+        def run(self, args: dict[str, object], runtime: ToolRuntime) -> ToolResult:
+            return ToolResult(success=True, summary="ok", returncode=0)
+
+    planner = StaticPlanner(
+        make_plan(
+            intent="install-and-run",
+            risk_level="high",
+            mode="safe_exec",
+            selected_tool="tool_fake_sensitive_known",
+            task_complete=True,
+        )
+    )
+    config = AppConfig(history_dir=tmp_path / "history", allowed_directories=[tmp_path])
+    history = HistoryLogger(config.history_dir)
+    registry = build_registry()
+    registry.register(FakeSensitiveTool())
+    policy = SecurityPolicy(config, registry)
+    orchestrator = Orchestrator(
+        planner=planner,
+        registry=registry,
+        policy=policy,
+        history=history,
+        confirm=lambda *_: True,
+    )
+
+    result = orchestrator.handle(
+        "continúa con instalación",
+        RuntimeOptions(
+            cwd=tmp_path,
+            conversation_context={
+                "session_facts": {"distribution": "Arch Linux", "system": "Linux"},
+                "active_task_frame": {"facts": {"distribution": "Arch Linux"}},
+            },
+        ),
+    )
+
+    assert len(result.trace) == 1
+    assert result.trace[0]["tool"] == "tool_fake_sensitive_known"

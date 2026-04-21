@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from jarvis.core.memory import SessionMemory
-from jarvis.core.models import ActionPlan, ExecutionMode, InteractionResult, RiskLevel
+from jarvis.core.models import ActionPlan, ExecutionMode, InteractionResult, RiskLevel, TaskResolutionStatus
 
 
 def make_plan() -> ActionPlan:
@@ -115,3 +115,88 @@ def test_session_memory_keeps_project_analysis_notes(tmp_path) -> None:
     assert context["active_project_context"]["analysis_summary"].startswith("Proyecto hardest_game")
     assert "pygame" in context["active_project_context"]["project_brief"]
     assert any("arquitectura por escenas" in note for note in context["active_project_context"]["notes"])
+
+
+def test_session_memory_context_exposes_input_signal_for_follow_up(tmp_path) -> None:
+    memory = SessionMemory(active_task_frame={"task_id": "task-1", "status": "in_progress"})
+
+    context = memory.context_for_request("sigue con el siguiente paso", tmp_path)
+
+    assert context["input_signal"]["classification"] == "continue_task"
+
+
+def test_session_memory_updates_active_task_frame_status(tmp_path) -> None:
+    memory = SessionMemory()
+    result = make_result(summary="README actualizado", assistant_response="Listo, README mejorado.")
+    result.executed = True
+    result.returncode = 0
+    result.task_status = TaskResolutionStatus.RESOLVED
+    result.validation_passed = True
+    result.plan.success_criteria = ["README actualizado con secciones de instalación y uso"]
+
+    memory.remember_turn("rehaz el readme de forma sólida", result, tmp_path)
+    context = memory.to_context_dict()
+
+    assert context["active_task_frame"]["status"] == "resolved"
+    assert context["active_task_frame"]["last_intent"] == "demo"
+
+
+def test_session_memory_bootstraps_required_actions_for_multi_step_request(tmp_path) -> None:
+    memory = SessionMemory()
+
+    context = memory.context_for_request(
+        "Buscame un juego open source en internet, instalalo y ejecutalo para probarlo",
+        tmp_path,
+    )
+
+    frame = context["active_task_frame"]
+    assert frame["objective"].startswith("Buscame un juego")
+    assert frame["required_actions"] == ["search", "install", "run"]
+    assert frame["completed_actions"] == []
+
+
+def test_session_memory_records_manual_install_claim_from_user_message(tmp_path) -> None:
+    memory = SessionMemory(active_task_frame={"task_id": "task-1", "status": "in_progress"})
+
+    context = memory.context_for_request("Instalé dosbox manualmente, puedes seguir", tmp_path)
+
+    facts = context["active_task_frame"]["facts"]
+    assert facts["package_installed:dosbox"] is True
+
+
+def test_session_memory_preserves_global_objective_over_intermediate_step(tmp_path) -> None:
+    memory = SessionMemory(
+        active_task_frame={
+            "task_id": "task-1",
+            "status": "in_progress",
+            "objective": "Buscar juego open source, instalarlo y ejecutarlo",
+            "required_actions": ["search", "install", "run"],
+            "completed_actions": ["search"],
+        }
+    )
+    result = make_result(summary="dosbox instalado")
+    result.executed = True
+    result.returncode = 0
+    result.task_status = TaskResolutionStatus.IN_PROGRESS
+    result.plan.selected_tool = "tool_package_install"
+    result.plan.operational_goal = "Instalar dosbox"
+
+    memory.remember_turn("Reinténtalo", result, tmp_path)
+    frame = memory.to_context_dict()["active_task_frame"]
+
+    assert frame["objective"] == "Buscar juego open source, instalarlo y ejecutarlo"
+    assert frame["completed_actions"] == ["search", "install"]
+    assert frame["remaining_actions"] == ["run"]
+
+
+def test_session_memory_keeps_session_facts_between_tasks(tmp_path) -> None:
+    memory = SessionMemory()
+    result = make_result(summary="ok")
+    result.executed = True
+    result.returncode = 0
+
+    memory.remember_turn("Instalé dosbox manualmente, puedes seguir", result, tmp_path)
+    context = memory.context_for_request("instálame doom I", tmp_path)
+
+    facts = context["active_task_frame"]["facts"]
+    assert facts["package_installed:dosbox"] is True

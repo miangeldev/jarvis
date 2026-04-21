@@ -105,6 +105,7 @@ class WebOpenTool(BaseTool):
             "url": "URL HTTP/HTTPS",
             "max_chars": "Máximo de caracteres de texto extraído (500-12000)",
             "max_links": "Máximo de links extraídos (1-80)",
+            "max_images": "Máximo de imágenes detectadas (1-30)",
         },
     )
 
@@ -117,11 +118,18 @@ class WebOpenTool(BaseTool):
         raw_url = require_str(args, "url")
         max_chars = _clamp(require_int(args, "max_chars", 4000), 500, 12000)
         max_links = _clamp(require_int(args, "max_links", 30), 1, 80)
+        max_images = _clamp(require_int(args, "max_images", 12), 1, 30)
         timeout = _effective_timeout(runtime)
 
         try:
             with _http_client(timeout=timeout) as client:
-                page = _fetch_page(client, raw_url, max_chars=max_chars, max_links=max_links)
+                page = _fetch_page(
+                    client,
+                    raw_url,
+                    max_chars=max_chars,
+                    max_links=max_links,
+                    max_images=max_images,
+                )
         except Exception as exc:  # noqa: BLE001
             return ToolResult(
                 success=False,
@@ -137,10 +145,11 @@ class WebOpenTool(BaseTool):
             "excerpt": page["excerpt"],
             "text": page["text"],
             "links": page["links"],
+            "images": page.get("images", []),
         }
         return ToolResult(
             success=True,
-            summary=f"Opened {page['url']}.",
+            summary=f"Opened {page['url']} and detected {len(payload['images'])} image(s).",
             stdout=json.dumps(payload, ensure_ascii=False, indent=2),
             data=payload,
         )
@@ -235,10 +244,11 @@ class _AnchorParser(HTMLParser):
 
 
 class _ReadablePageParser(HTMLParser):
-    def __init__(self, base_url: str, *, max_links: int) -> None:
+    def __init__(self, base_url: str, *, max_links: int, max_images: int) -> None:
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self.max_links = max_links
+        self.max_images = max_images
         self._skip_depth = 0
         self._in_title = False
         self._title_chunks: list[str] = []
@@ -247,8 +257,17 @@ class _ReadablePageParser(HTMLParser):
         self._active_link_text: list[str] = []
         self._links: list[dict[str, str]] = []
         self._seen_links: set[str] = set()
+        self._images: list[dict[str, str]] = []
+        self._seen_images: set[str] = set()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attrs_map = {key.casefold(): value for key, value in attrs if key}
+        if tag == "meta":
+            self._handle_meta_tag(attrs_map)
+        elif tag == "link":
+            self._handle_link_tag(attrs_map)
+        elif tag == "img":
+            self._handle_img_tag(attrs_map)
         if tag in SKIP_TEXT_TAGS:
             self._skip_depth += 1
             return
@@ -304,6 +323,10 @@ class _ReadablePageParser(HTMLParser):
     def links(self) -> list[dict[str, str]]:
         return list(self._links)
 
+    @property
+    def images(self) -> list[dict[str, str]]:
+        return list(self._images)
+
     def _add_link(self, raw_href: str, anchor_text: str) -> None:
         if len(self._links) >= self.max_links:
             return
@@ -324,6 +347,69 @@ class _ReadablePageParser(HTMLParser):
             {
                 "url": candidate,
                 "text": text or urlparse(candidate).netloc,
+            }
+        )
+
+    def _handle_meta_tag(self, attrs: dict[str, str | None]) -> None:
+        raw_key = (
+            attrs.get("property")
+            or attrs.get("name")
+            or attrs.get("itemprop")
+            or ""
+        )
+        key = str(raw_key).casefold().strip()
+        if key not in {"og:image", "og:image:url", "twitter:image", "twitter:image:src", "image"}:
+            return
+        content = (attrs.get("content") or "").strip()
+        if not content:
+            return
+        self._add_image(content, alt="", source=f"meta:{key}")
+
+    def _handle_link_tag(self, attrs: dict[str, str | None]) -> None:
+        rel = str(attrs.get("rel") or "").casefold()
+        if "image_src" not in rel and "image" not in rel:
+            return
+        href = (attrs.get("href") or "").strip()
+        if not href:
+            return
+        self._add_image(href, alt="", source=f"link:{rel or 'image'}")
+
+    def _handle_img_tag(self, attrs: dict[str, str | None]) -> None:
+        src = (attrs.get("src") or "").strip()
+        srcset = (attrs.get("srcset") or "").strip()
+        if not src and srcset:
+            src = _first_srcset_candidate(srcset)
+        if not src:
+            for key in ("data-src", "data-original", "data-lazy-src"):
+                candidate = (attrs.get(key) or "").strip()
+                if candidate:
+                    src = candidate
+                    break
+        if not src:
+            return
+        alt = (attrs.get("alt") or "").strip()
+        self._add_image(src, alt=alt, source="img")
+
+    def _add_image(self, raw_src: str, *, alt: str, source: str) -> None:
+        if len(self._images) >= self.max_images:
+            return
+        src = raw_src.strip()
+        if not src or src.startswith("data:") or src.startswith("javascript:"):
+            return
+        candidate = urljoin(self.base_url, src)
+        try:
+            candidate = _validate_public_web_url(candidate, resolve_dns=False)
+        except ValueError:
+            return
+        canonical = _canonical_url(candidate)
+        if canonical in self._seen_images:
+            return
+        self._seen_images.add(canonical)
+        self._images.append(
+            {
+                "url": candidate,
+                "alt": _normalize_space(alt),
+                "source": source,
             }
         )
 
@@ -399,6 +485,7 @@ def _fetch_page(
     *,
     max_chars: int,
     max_links: int,
+    max_images: int,
 ) -> dict[str, Any]:
     safe_url = _validate_public_web_url(raw_url, resolve_dns=True)
     response = client.get(safe_url)
@@ -410,16 +497,20 @@ def _fetch_page(
     title = ""
     text = ""
     links: list[dict[str, str]] = []
+    images: list[dict[str, str]] = []
     looks_like_html = "html" in content_type.casefold() or "<html" in body[:500].casefold()
     if looks_like_html:
-        parser = _ReadablePageParser(final_url, max_links=max_links)
+        parser = _ReadablePageParser(final_url, max_links=max_links, max_images=max_images)
         parser.feed(body)
         title = parser.title or urlparse(final_url).netloc
         text = parser.text
         links = parser.links
+        images = parser.images
     else:
         title = urlparse(final_url).netloc
         text = _normalize_space(body)
+        if content_type.casefold().startswith("image/"):
+            images = [{"url": final_url, "alt": "", "source": "resource"}]
 
     bounded_text = text[:max_chars]
     return {
@@ -429,6 +520,7 @@ def _fetch_page(
         "text": bounded_text,
         "excerpt": bounded_text[:1000],
         "links": links[:max_links],
+        "images": images[:max_images],
     }
 
 
@@ -462,7 +554,13 @@ def _crawl_links(
                 continue
             seen_urls.add(canonical)
             try:
-                page = _fetch_page(client, url, max_chars=max_chars_per_page, max_links=max_links_per_page * 2)
+                page = _fetch_page(
+                    client,
+                    url,
+                    max_chars=max_chars_per_page,
+                    max_links=max_links_per_page * 2,
+                    max_images=8,
+                )
             except Exception as exc:  # noqa: BLE001
                 errors.append({"url": url, "error": str(exc)})
                 continue
@@ -615,6 +713,13 @@ def _maybe_ip(hostname: str):
 
 def _clamp(value: int, lower: int, upper: int) -> int:
     return max(lower, min(value, upper))
+
+
+def _first_srcset_candidate(srcset: str) -> str:
+    first = srcset.split(",", 1)[0].strip()
+    if not first:
+        return ""
+    return first.split(" ", 1)[0].strip()
 
 
 def web_tools() -> list[BaseTool]:

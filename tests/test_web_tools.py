@@ -9,6 +9,7 @@ from jarvis.tools.base import ToolRuntime
 from jarvis.tools.web import (
     WebFollowLinksTool,
     WebOpenTool,
+    _fetch_page,
     _extract_duckduckgo_results,
     _validate_public_web_url,
 )
@@ -76,6 +77,7 @@ def test_web_open_tool_uses_parsed_page_payload(tmp_path, monkeypatch: pytest.Mo
             "text": "Texto principal de prueba",
             "excerpt": "Texto principal",
             "links": [{"url": "https://example.com/next", "text": "Siguiente"}],
+            "images": [{"url": "https://example.com/cover.png", "alt": "cover", "source": "meta:og:image"}],
         },
     )
 
@@ -84,6 +86,50 @@ def test_web_open_tool_uses_parsed_page_payload(tmp_path, monkeypatch: pytest.Mo
     assert result.success is True
     assert result.data["title"] == "Demo Article"
     assert result.data["links"][0]["url"] == "https://example.com/next"
+    assert result.data["images"][0]["url"] == "https://example.com/cover.png"
+
+
+def test_fetch_page_extracts_meta_and_img_images(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _DummyResponse:
+        def __init__(self, url: str, text: str) -> None:
+            self.url = url
+            self.text = text
+            self.headers = {"content-type": "text/html; charset=utf-8"}
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _DummyClient:
+        def get(self, _url: str):
+            return _DummyResponse(
+                "https://example.com/news",
+                """
+                <html>
+                  <head>
+                    <meta property="og:image" content="https://cdn.example.com/cover.jpg" />
+                  </head>
+                  <body>
+                    <img src="/images/inline.png" alt="inline image" />
+                    <p>Contenido</p>
+                  </body>
+                </html>
+                """,
+            )
+
+    monkeypatch.setattr("jarvis.tools.web._validate_public_web_url", lambda raw_url, **_kwargs: raw_url)
+
+    page = _fetch_page(
+        _DummyClient(),
+        "https://example.com/news",
+        max_chars=2000,
+        max_links=10,
+        max_images=5,
+    )
+
+    assert page["url"] == "https://example.com/news"
+    assert len(page["images"]) >= 2
+    assert page["images"][0]["url"] == "https://cdn.example.com/cover.jpg"
+    assert any(image["url"] == "https://example.com/images/inline.png" for image in page["images"])
 
 
 def test_web_follow_links_tool_prioritizes_relevant_links(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
