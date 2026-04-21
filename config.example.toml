@@ -3,7 +3,7 @@
 provider = "openai-compatible"
 api_key = "sk-xxxx"
 base_url = "https://api.openai.com/v1"
-model = "gpt-4.1-mini"
+model = "gpt-5.4-nano"
 timeout = 30.0
 verbose = false
 color = true
